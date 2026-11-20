@@ -1,0 +1,38 @@
+schema: spec-driven
+
+context: |
+  Port em Rust do opencow: painel de terminal que observa, somente leitura, uma sessão
+  do Claude Code lendo os transcripts de ~/.claude/projects/.
+
+  Stack: Rust, ratatui + crossterm, serde_json. Binário único, sem runtime.
+
+  LEIA ANTES DE PLANEJAR:
+  - docs/PLATAFORMA.md — o que o Claude Code grava em disco, medido, e as armadilhas do
+    formato. A principal: a chave `finished` do meta.json de sub-agente só existe depois
+    que ele termina, então ausência significa EM EXECUÇÃO, não estado indeterminado.
+  - docs/ACHADOS.md — os 19 defeitos que a implementação em Python cometeu, cada um com
+    o teste que o pega. Um port não herda o código, mas herda as armadilhas.
+  - docs/DESEMPENHO.md — por que este port existe: ~11% de um núcleo, dos quais ~10% são
+    renderização e menos de 1% é leitura. Alvo: abaixo de 3%.
+  - openspec/specs/ — o contrato de comportamento, já escrito e validado.
+
+  As specs vieram da implementação em Python e são agnósticas de linguagem: descrevem
+  comportamento observável, não implementação. Trate-as como critério de aceite, e
+  proponha delta quando o port precisar divergir.
+
+  Dados de teste: tests/fixtures/ traz transcripts reais anonimizados, incluindo
+  hierarquia de três níveis, agente interrompido, agente sem metadados, JSON inválido,
+  linha truncada e tipo de linha desconhecido.
+
+  Invariantes que valem em qualquer linguagem:
+  - somente leitura; nunca escrever sob ~/.claude;
+  - nenhum número de progresso: o Claude Code não fornece esse dado;
+  - campo ausente aparece como desconhecido, nunca com padrão disfarçado de real;
+  - a cor nunca é a única portadora de informação;
+  - prompts e resultados de ferramenta entram no log como resumo de uma linha.
+
+rules:
+  design:
+    - Registre a medição de CPU antes e depois de qualquer decisão de desempenho
+  tasks:
+    - Cada tarefa declara como verificar, com comando ou comportamento observável

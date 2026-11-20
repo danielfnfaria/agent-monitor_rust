@@ -1,0 +1,13 @@
+{
+  "agentType": "claude-code-guide",
+  "isBuiltIn": true,
+  "launchedWithDefaults": true,
+  "description": "demo subagent task",
+  "toolUseId": "toolu_1efb96b07984eb974c41bb8d",
+  "spawnDepth": 1,
+  "requestShape": "background",
+  "requestNonInteractive": true,
+  "model": "claude-haiku-5-5",
+  "pickedEffortModel": "claude-opus-5",
+  "finished": true
+}

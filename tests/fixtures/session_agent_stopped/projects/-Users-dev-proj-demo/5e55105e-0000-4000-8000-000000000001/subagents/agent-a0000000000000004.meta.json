@@ -1,0 +1,15 @@
+{
+  "agentType": "geral",
+  "isBuiltIn": false,
+  "launchedWithDefaults": true,
+  "description": "demo subagent task",
+  "toolUseId": "toolu_1d0f430a99e1572b336eb459",
+  "parentAgentId": "a0000000000000002",
+  "spawnDepth": 3,
+  "requestShape": "background",
+  "requestNonInteractive": true,
+  "pickedEffortModel": "claude-opus-5",
+  "finished": false,
+  "model": "claude-opus-5",
+  "stoppedByUser": true
+}

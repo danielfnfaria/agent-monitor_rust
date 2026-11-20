@@ -1,0 +1,13 @@
+{
+  "agentType": "coordenador",
+  "isBuiltIn": false,
+  "launchedWithDefaults": true,
+  "description": "demo subagent task",
+  "toolUseId": "toolu_21ae632410a1223d94ea36d1",
+  "spawnDepth": 1,
+  "requestShape": "background",
+  "requestNonInteractive": true,
+  "pickedEffortModel": "claude-opus-5",
+  "finished": true,
+  "model": "claude-opus-5"
+}
