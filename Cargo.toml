@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["nucleo", "app"]
+
+[workspace.package]
+# Edition 2024: estável desde o Rust 1.85; o toolchain local é 1.87.
+edition = "2024"
+version = "0.1.0"
+publish = false

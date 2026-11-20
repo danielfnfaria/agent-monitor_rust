@@ -32,9 +32,9 @@ Medição de referência (Python, 36 sub-agentes, log de 1.000 entradas, `proces
 
 ### D1 — Dois crates, e a dependência como fato do `Cargo.toml`
 
-Workspace com `core/` e `app/`. `core/` depende só de `std` e `chrono`. `app/` depende de `core` mais os adapters (`serde`/`serde_json`, `toml`, `libc`). O núcleo **não consegue** nomear `ratatui`, `serde_json` nem `toml`, porque essas dependências não estão no `Cargo.toml` dele: violar a regra é erro de compilação, não de revisão.
+Workspace com `nucleo/` e `app/`. `nucleo/` depende só de `std` e `chrono`. `app/` depende de `nucleo` mais os adapters (`serde`/`serde_json`, `toml`, `libc`). O núcleo **não consegue** nomear `ratatui`, `serde_json` nem `toml`, porque essas dependências não estão no `Cargo.toml` dele: violar a regra é erro de compilação, não de revisão.
 
-**O que o `Cargo.toml` não barra**, e é preciso dizer em voz alta: `std::fs` e `SystemTime::now()` vivem na `std` e estão ao alcance de qualquer crate. Para esses a guarda é um `clippy.toml` no `core/`, com `disallowed-types` (`std::fs::File`) e `disallowed-methods` (`std::fs::read_to_string`, `std::fs::metadata`, `std::time::SystemTime::now`, `std::time::Instant::now`) — mecânico e verificável em CI, ao contrário de `grep`. A primeira tarefa confirma que o `clippy.toml` por crate é respeitado dentro do workspace; se não for, o `grep` em `core/src` fica como rede, nunca como guarda principal.
+**O que o `Cargo.toml` não barra**, e é preciso dizer em voz alta: `std::fs` e `SystemTime::now()` vivem na `std` e estão ao alcance de qualquer crate. Para esses a guarda é um `clippy.toml` no `nucleo/`, com `disallowed-types` (`std::fs::File`) e `disallowed-methods` (`std::fs::read_to_string`, `std::fs::metadata`, `std::time::SystemTime::now`, `std::time::Instant::now`) — mecânico e verificável em CI, ao contrário de `grep`. **Verificado na fase A**: o `clippy.toml` por crate É respeitado dentro do workspace — com `std::fs::metadata` e `SystemTime::now` plantados no `nucleo`, `cargo clippy -p nucleo -- -D warnings` reprovou os dois com `use of a disallowed method`. A guarda é mecânica de fato, e o `grep` da tarefa 12.2 fica como rede redundante, não como guarda principal.
 
 *Alternativa*: sete crates (um por camada). Rejeitada: é o cheiro oposto, cerimônia sem segunda razão para existir. Dois é o limite.
 
@@ -80,6 +80,8 @@ Recalculada a cada rodada. Consequências:
 
 Regra: **derive do que é reescrito; acumule só sobre o que é append-only.** O `meta.json` é reescrito, e acumular sobre ele foi o erro dos achados 1, 2 e 3. O `.jsonl` é append-only e cada linha é vista uma vez, então fold ali é seguro.
 
+**Mas append-only não basta: o fold também exige que os eventos sejam distintos.** Medido em 28.695 linhas reais de 25 sessões desta máquina: de 5.011 linhas `assistant`, **1.745 `message.id` aparecem em mais de uma linha repetindo o mesmo `usage`** — 942 em duas linhas, 654 em três, 136 em quatro, e até seis. Em 100% dos casos o `usage` repetido é idêntico, ou seja, é **repetição do mesmo consumo, não consumo novo**. Somar por linha infla o total de tokens em cerca de 2,5×, e um total inflado na tela é exatamente o número que o projeto proíbe. Portanto o fold de tokens é por **`message.id` distinto**, não por linha.
+
 | Derivado (recalculado) | Acumulado (fold sobre eventos) |
 | --- | --- |
 | estado de cada agente | totais de tokens |
@@ -89,7 +91,7 @@ Regra: **derive do que é reescrito; acumule só sobre o que é append-only.** O
 
 Caso híbrido, e é o que a spec pede: `sessão ocupada = turno_aberto (acumulado dos eventos) && (agora − mtime do transcript < intervalo) (derivado)`. O prompt do usuário abre o turno (achado 6); silêncio dentro do intervalo não fecha nada (achado 5); só o fim de turno fecha, e o intervalo é a salvaguarda para a sessão morta.
 
-A leitura incremental (retenção da linha incompleta; reinício do offset quando o arquivo encolhe ou é substituído, reconstruindo o fold do zero) é parte do adapter em `app/`; o `core` só vê linhas completas.
+A leitura incremental (retenção da linha incompleta; reinício do offset quando o arquivo encolhe ou é substituído, reconstruindo o fold do zero) é parte do adapter em `app/`; o `nucleo` só vê linhas completas.
 
 ### D6 — Três intervalos distintos, que não se confundem
 
@@ -118,11 +120,11 @@ Regra do projeto: toda decisão de desempenho cita o número do Python e o alvo,
 | Carga inicial do histórico (D5) | 0,13 s de CPU, uma vez | não maior que isso | tempo de CPU da primeira rodada sobre a fixture grande |
 | Aplicação inteira | ~11% (reconferir) | < 3% | só na change da TUI |
 
-Método: o mesmo do Python (CPU do processo sobre tempo de parede, janela de 10 s, 36 sub-agentes, sondagem 200 ms), para os números serem comparáveis. A `std` não expõe o equivalente de `getrusage`, então a CPU do processo vem de `libc::getrusage` (`ru_utime` + `ru_stime`) **no `app/`** — `libc` é a ligação com a chamada de sistema que o próprio `DESEMPENHO.md` nomeia, não um crate de medição de CPU, e o `core/` continua sem dependência. Medir por fora (`/usr/bin/time -l`) serviria para esta change, mas não para o indicador de CPU na própria barra de título que a change da TUI vai precisar: decidir agora evita decidir duas vezes. O "antes" do Python é **reconferido** antes de virar justificativa. Esta change entrega a leitura; o total fica para a TUI.
+Método: o mesmo do Python (CPU do processo sobre tempo de parede, janela de 10 s, 36 sub-agentes, sondagem 200 ms), para os números serem comparáveis. A `std` não expõe o equivalente de `getrusage`, então a CPU do processo vem de `libc::getrusage` (`ru_utime` + `ru_stime`) **no `app/`** — `libc` é a ligação com a chamada de sistema que o próprio `DESEMPENHO.md` nomeia, não um crate de medição de CPU, e o `nucleo/` continua sem dependência. Medir por fora (`/usr/bin/time -l`) serviria para esta change, mas não para o indicador de CPU na própria barra de título que a change da TUI vai precisar: decidir agora evita decidir duas vezes. O "antes" do Python é **reconferido** antes de virar justificativa. Esta change entrega a leitura; o total fica para a TUI.
 
 ### D9 — Camada anticorrupção e vocabulário de oito eventos
 
-Linha de transcript → evento próprio: início de sessão, prompt do usuário, turno do assistente, início de uso de ferramenta, resultado de ferramenta, início de sub-agente, fim de sub-agente, fim de turno. Nenhum consumidor a jusante vê linha bruta, porque o formato é interno e muda entre versões. A tradução vive só em `app/` (é onde está `serde_json`); o `core` recebe eventos já tipados. Tipos não reconhecidos vão para um **contador**, não para um erro (numa sessão longa real passam de 2.000, e isso é o caso normal). Prompts e resultados de ferramenta viram resumo de uma linha com o tamanho omitido indicado (achado 9); linhas `isMeta: true` não são prompt.
+Linha de transcript → evento próprio: início de sessão, prompt do usuário, turno do assistente, início de uso de ferramenta, resultado de ferramenta, início de sub-agente, fim de sub-agente, fim de turno. Nenhum consumidor a jusante vê linha bruta, porque o formato é interno e muda entre versões. A tradução vive só em `app/` (é onde está `serde_json`); o `nucleo` recebe eventos já tipados. Tipos não reconhecidos vão para um **contador**, não para um erro (numa sessão longa real passam de 2.000, e isso é o caso normal). Prompts e resultados de ferramenta viram resumo de uma linha com o tamanho omitido indicado (achado 9); linhas `isMeta: true` não são prompt.
 
 *Alternativa*: expor `serde_json::Value` ao núcleo. Rejeitada: o formato interno vazaria por todo o sistema.
 
@@ -138,7 +140,7 @@ Linha de transcript → evento próprio: início de sessão, prompt do usuário,
 | linha desconhecida / JSON malformado / linha truncada | **não são erros**: entradas esperadas, com contador. Modelá-las como `Err` polui o caminho inteiro |
 | falha de verdade | `Result` só na fronteira: sessão não existe, sem permissão de leitura ⇒ sai com código ≠ 0 |
 
-`clippy` com `unwrap_used` **negado no crate `core`**.
+`clippy` com `unwrap_used` **negado no crate `nucleo`**.
 
 ### D11 — Quais achados morrem de graça, e quais não
 
@@ -160,7 +162,7 @@ Registrado para a change seguinte: chaves do TOML de configuração em **inglês
 ## Risks / Trade-offs
 
 - **Formato interno sem contrato** → camada anticorrupção (D9) mais fixtures capturadas; quando o formato mudar, o painel mostra menos, não quebra.
-- **mtime como sinal de vida sofre com relógio e NFS** → `SystemTime::duration_since` **retorna `Err`** quando o mtime está no futuro; a leitura segura do erro é "acabou de ser escrito", logo vivo. Nunca `.unwrap()` (reforçado por `unwrap_used` negado no `core`). Teste com mtime no futuro.
+- **mtime como sinal de vida sofre com relógio e NFS** → `SystemTime::duration_since` **retorna `Err`** quando o mtime está no futuro; a leitura segura do erro é "acabou de ser escrito", logo vivo. Nunca `.unwrap()` (reforçado por `unwrap_used` negado no `nucleo`). Teste com mtime no futuro.
 - **Recalcular o estado derivado a cada rodada custa CPU** → o orçamento vem da medição (0,87% só de leitura em Python), não de presunção; medir conforme D8 e, se estourar, reavaliar antes de otimizar.
 - **Verificação de não interferência sobre diretório ao vivo acusa falso positivo** (o Claude Code escreve) → rodar sempre sobre **cópia estática** (achado 17).
 - **Sem segunda implementação, sem trait (D2)** → se a TUI ou um teste exigir isolar o filesystem, adicionar o trait nesse momento, com a segunda implementação já existindo.
@@ -171,7 +173,7 @@ Registrado para a change seguinte: chaves do TOML de configuração em **inglês
 Sem migração: projeto sem usuários nem dados persistidos; o painel em Python segue existindo como referência de CPU. Ordem de execução:
 
 1. Commit de linha de base (achado 19) antes de qualquer teste de regressão.
-2. Workspace com `core/` e `app/`; deps como em D1.
+2. Workspace com `nucleo/` e `app/`; deps como em D1.
 3. Núcleo: tipos, função de estado (D4), fold (D5), contagens e árvore.
 4. Adapters: descoberta, leitura incremental, camada anticorrupção.
 5. Cenários das specs sobre as fixtures; mutação de fixture em teste para o agente retomado.
@@ -184,4 +186,4 @@ Rollback: apagar o workspace; nada fora dele é tocado.
 - **Valor padrão da taxa de quadros**: fica para a change da TUI, com medição (D6).
 - **Indicador de CPU na tela**: hoje ausente de todas as specs. Entra como delta de `observer-tui` ou como requisito novo? Decide-se na change da TUI.
 - **Reconferir o ~11% do Python** antes de usá-lo como justificativa (nota do `DESEMPENHO.md`); se o Python já estiver perto de 3%, o port é escolha de arquitetura, não de desempenho. Não muda o desenho desta change.
-- ~~Como obter CPU do processo em Rust~~ — **resolvido**: `libc::getrusage` no `app/`, ver D8. O `core/` segue sem dependência, e a proposal foi corrigida.
+- ~~Como obter CPU do processo em Rust~~ — **resolvido**: `libc::getrusage` no `app/`, ver D8. O `nucleo/` segue sem dependência, e a proposal foi corrigida.
