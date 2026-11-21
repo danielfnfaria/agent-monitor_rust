@@ -1,11 +1,16 @@
-//! Interface de terminal. O layout é função pura sobre um instantâneo
-//! imutável (D4); só `desenho`, `terminal` e `laco` tocam `ratatui`/`crossterm`.
+//! Terminal interface. The layout is a pure function over an immutable
+//! snapshot (D4); only `draw`, `terminal` and `event_loop` touch
+//! `ratatui`/`crossterm`.
 
 pub mod config;
-pub mod desenho;
-pub mod laco;
+pub mod console;
+pub mod cpu_meter;
+pub mod divider;
+pub mod draw;
+pub mod event_loop;
+pub mod frame;
+pub mod graph;
+pub mod keys;
 pub mod layout;
-pub mod medidor_cpu;
-pub mod quadro;
 pub mod terminal;
-pub mod tema;
+pub mod theme;

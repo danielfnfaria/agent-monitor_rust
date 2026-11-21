@@ -1,9 +1,0 @@
-# Guarda mecânica do que o Cargo.toml não barra (D1): o núcleo não toca
-# o filesystem nem o relógio do sistema.
-disallowed-types = ["std::fs::File"]
-disallowed-methods = [
-    "std::fs::read_to_string",
-    "std::fs::metadata",
-    "std::time::SystemTime::now",
-    "std::time::Instant::now",
-]

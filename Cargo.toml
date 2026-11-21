@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["nucleo", "app"]
+members = ["domain", "app"]
 
 [workspace.package]
 # Edition 2024: estável desde o Rust 1.85; o toolchain local é 1.87.

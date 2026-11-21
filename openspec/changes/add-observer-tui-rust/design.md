@@ -4,7 +4,7 @@ Motivação e escopo: ver `proposal.md`. Contrato: `openspec/specs/observer-tui/
 
 Fatos que moldam o desenho:
 
-- A camada de dados está pronta e medida: `nucleo/` (`chrono` como única dependência; `clippy.toml` reprova `std::fs::*`, `SystemTime::now` e `Instant::now`) e `app/` (descoberta, leitor incremental, tradução, `Observador`, `Sondador`, headless, `cpu.rs` com `libc::getrusage`).
+- A camada de dados está pronta e medida: `domain/` (`chrono` como única dependência; `clippy.toml` reprova `std::fs::*`, `SystemTime::now` e `Instant::now`) e `app/` (descoberta, leitor incremental, tradução, `Observador`, `Sondador`, headless, `cpu.rs` com `libc::getrusage`).
 - O que a tela consome já existe: `Observador::arvore(agora)` devolve a `Arvore` com `VisaoAgente` (estado, descrição, modelo, profundidade, pai, `pai_presumido`), `Contagem` por estado e `caminhos_vivos()` / `ancestrais_encerrados_no_caminho()` (nó de passagem); `Log::entradas()` em ordem; totais de tokens e `ocupada(agora)`; `Observador::falhas()`.
 - O `Log` tem um **contador de revisão monotônico** (`Log::revisao()`), incrementado em toda inserção, inclusive fora de ordem com o log cheio, e em `descartar_origem`. Esse é o sinal que matou o achado 8. Ver a ressalva em D2: ele cobre o log, não o estado inteiro.
 - O `main.rs` atual é andaime: uma linha de texto por rodada, `USO` manual, binário chamado `app`.
@@ -23,7 +23,7 @@ Medição de referência (Python/Textual, 36 sub-agentes, log de 1.000 entradas,
 
 **Non-Goals:**
 
-- Mudar a camada de dados, o `nucleo/` ou as decisões D1 a D11 da change anterior. O `nucleo/` não passa a conhecer terminal, cor nem largura.
+- Mudar a camada de dados, o `domain/` ou as decisões D1 a D11 da change anterior. O `domain/` não passa a conhecer terminal, cor nem largura.
 - Entrada de prompt, mouse, seleção de sessão em tela, ou qualquer forma de enviar algo à sessão observada.
 - Rolagem da árvore; a spec manda **degradar e indicar ocultos**, não rolar.
 - Abstrair o terminal com trait: o teste de layout é função pura (D4), e o `TestBackend` da própria biblioteca cobre a saída. Sem `dyn` (mesma razão da D2 anterior).
@@ -47,7 +47,7 @@ O laço (D9) só chama `terminal.draw` se uma de três coisas for verdadeira: o 
 
 Como a spec exige movimento **só enquanto a sessão está ocupada** (nó raiz e nós em execução com a mesma indicação, estática quando ociosa), o tique de animação só existe com a sessão ocupada. **Painel ocioso desenha quase nada** — só em mudança real, redimensionamento ou tecla. É a principal economia estrutural: o caso mais comum de um monitor deixado aberto custa próximo de zero além da sondagem.
 
-**Ressalva a resolver na implementação, não deixada ao acaso.** O contador existente é do `Log`. A tela também depende de coisas que não passam pelo log: totais de tokens, mtime/meta dos agentes, avisos de leitura, e sobretudo o **estado derivado por tempo** (D4 da change anterior: `estado = f(observação, agora, intervalo)`). Um agente cruza o intervalo de obsolescência **sem que nenhum byte chegue ao disco**, então nenhum contador de dados sobe. Decisão: o `Observador` ganha **uma revisão própria, monotônica, incrementada por `atualizar` quando a rodada trouxe qualquer coisa** (a do log entra nela, não a substitui como assinatura), e a **transição por tempo** é coberta comparando, a cada tique de sondagem, a tupla barata `(Contagem, ocupada)` — duas comparações de inteiros, não uma assinatura do conteúdo. Se a tupla mudar, conta como mudança. Isso é uma adição ao `app/`, não ao `nucleo/`.
+**Ressalva a resolver na implementação, não deixada ao acaso.** O contador existente é do `Log`. A tela também depende de coisas que não passam pelo log: totais de tokens, mtime/meta dos agentes, avisos de leitura, e sobretudo o **estado derivado por tempo** (D4 da change anterior: `estado = f(observação, agora, intervalo)`). Um agente cruza o intervalo de obsolescência **sem que nenhum byte chegue ao disco**, então nenhum contador de dados sobe. Decisão: o `Observador` ganha **uma revisão própria, monotônica, incrementada por `atualizar` quando a rodada trouxe qualquer coisa** (a do log entra nela, não a substitui como assinatura), e a **transição por tempo** é coberta comparando, a cada tique de sondagem, a tupla barata `(Contagem, ocupada)` — duas comparações de inteiros, não uma assinatura do conteúdo. Se a tupla mudar, conta como mudança. Isso é uma adição ao `app/`, não ao `domain/`.
 
 *Alternativa*: desenhar sempre a taxa de quadros fixa. Rejeitada: é o comportamento que custou os 10 pontos, e o ocioso pagaria por nada.
 
@@ -90,7 +90,7 @@ Medir célula a célula é correto para emoji e CJK (achado 12) e foi a conta ma
 
 ### D6 — Degradação por posicionamento real, não por estimativa
 
-Achados 10 e 11. O desenho **posiciona cada etapa candidata de verdade** e **conta os ocultos**. As etapas, na ordem da spec: nó completo (duas linhas) → sem linha do nome → só descrição abreviada → **marca** por agente (sem caixa, sem texto) → ocultar agentes. Para cada candidata, o posicionador roda o layout completo no espaço disponível e devolve `(ocultos, etapa)`; vale a que **esconde menos** e, no empate, a **menos degradada**. Nunca uma conta de altura que escolhe a etapa e depois é desmentida pelo posicionamento.
+Achados 10 e 11. O desenho **posiciona cada etapa candidata de verdade** e **conta os ocultos**. As etapas, na ordem da spec: nó completo (duas linhas) → sem linha do nome → só descrição abreviada → **marca** por agente (sem caixa, sem texto) → ocultar agentes. Para cada candidata, o posicionador roda o layout completo no espaço disponível e devolve `(ocultos, etapa)`; vale a que **esconde menos**. No empate a regra depende de haver oculto ou não, e a spec decide: ela exige que *"só depois desse último degrau o sistema SHALL deixar de exibir agentes"*. Logo, **empate com zero ocultos → a menos degradada** (mostra mais informação pelo mesmo preço); **empate com ocultos > 0 → a marca**, porque esconder agente antes de esgotar o degrau da marca viola a spec, por mais que a etapa menos degradada esconda o mesmo número. Nunca uma conta de altura que escolhe a etapa e depois é desmentida pelo posicionamento.
 
 **Propriedade a garantir, para qualquer layout:** se algum agente em execução está oculto, então **não há espaço para mais um nó** — nunca linhas livres com algo escondido. O corte, quando inevitável, **encaixa os nós que ainda cabem** em vez de derrubar o galho inteiro do irmão seguinte (a causa do achado 11). A spec exige também que os níveis mais próximos da raiz sejam os mostrados (terminal estreito/árvore maior que a tela) e que o indicador diga **quantos** ficaram de fora.
 
@@ -126,7 +126,7 @@ A spec pede também que erros de leitura, linhas não reconhecidas e perda do ar
 
 ### D10 — Chaves do TOML em inglês e onde mora cada ajuste
 
-Fecha a questão aberta do original (que tinha escolhido português): **chaves em inglês** (`theme`, `themes`, `frame_rate`, e as cores por papel). Cada capability declara os próprios ajustes: a taxa de quadros é de `observer-tui`; o intervalo de obsolescência segue de `session-source`; as cores e o tema ativo, de `theme-config`. O arquivo é um só (`<config>/opencow/config.toml`, `XDG_CONFIG_HOME` quando definida e não vazia). Campo desconhecido é aviso, não erro fatal. A leitura do arquivo e o `toml` ficam em `app/`, onde já estão.
+Fecha a questão aberta do original (que tinha escolhido português): **chaves em inglês** (`theme`, `themes`, `frame_rate`, e as cores por papel). Cada capability declara os próprios ajustes: a taxa de quadros é de `observer-tui`; o intervalo de obsolescência segue de `session-source`; as cores e o tema ativo, de `theme-config`. O arquivo é um só (`<config>/agent-monitor/config.toml`, `XDG_CONFIG_HOME` quando definida e não vazia). Campo desconhecido é aviso, não erro fatal. A leitura do arquivo e o `toml` ficam em `app/`, onde já estão.
 
 ### D11 — Medição de CPU: antes e depois de cada decisão de desempenho
 
@@ -163,7 +163,7 @@ Duas ressalvas de método. Primeiro, o ~11% do Python **precisa ser reconferido*
 Sem migração: projeto sem usuários nem dados persistidos, e o painel em Python segue como referência de CPU. Ordem de execução:
 
 1. Commit de linha de base (achado 19) antes de qualquer teste de regressão.
-2. Adicionar `ratatui` e `crossterm` ao `app/` (e `proptest` como dev-dependency). O `nucleo/` não muda; conferir pelo `Cargo.toml` e pelo `clippy` que continua sem elas.
+2. Adicionar `ratatui` e `crossterm` ao `app/` (e `proptest` como dev-dependency). O `domain/` não muda; conferir pelo `Cargo.toml` e pelo `clippy` que continua sem elas.
 3. Tema e configuração: parsing de cor, resolução com avisos, localização do arquivo (cenários de `theme-config`).
 4. Layout puro (D4, D6, D7) com os cenários e a propriedade de ocultos.
 5. Desenho e laço (D2, D3, D9): guarda de terminal, atalhos, rolagem pausável, `draw` condicional, revisão do `Observador`.
@@ -176,6 +176,6 @@ Rollback: reverter ao commit de linha de base; a camada de dados e o modo headle
 ## Open Questions
 
 - **Confirmar 4 quadros/s como padrão da taxa de quadros.** O valor está declarado na spec; resta **confirmá-lo contra o alvo de < 3%** (D3, D11) com a curva CPU × taxa na fixture de 36 agentes. Se a medição não sustentar 4, a mudança do padrão exige delta na spec, não decisão local.
-- **Nome do binário.** Hoje é `app`, que é ruim; quatro testes usam `CARGO_BIN_EXE_app`. Escolher o nome (o diretório de configuração da spec já é `opencow/`) e renomear os testes. Não muda o comportamento.
+- **Nome do binário.** Hoje é `app`, que é ruim; quatro testes usam `CARGO_BIN_EXE_app`. **Resolvido:** o usuário confirmou `agent-monitor` em 2026-11-21, e o diretório de configuração da spec acompanha (`<config>/agent-monitor/config.toml`). Os testes usam `CARGO_BIN_EXE_agent-monitor`. Não muda o comportamento.
 - **Como o `Observador` expõe a revisão geral** (D2): contador novo no `Observador` ou combinação das revisões de `Log`, fold e nós. Detalhe de implementação, dentro da decisão tomada.
 - **Reconferir o ~11% do Python** antes de usá-lo como justificativa. Se já estiver perto de 3%, o port é escolha de arquitetura e não de desempenho; não muda este desenho.

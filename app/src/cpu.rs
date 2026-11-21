@@ -1,65 +1,67 @@
-//! CPU consumida pelo próprio processo (D8, 11.3).
+//! CPU consumed by the process itself (D8, 11.3).
 //!
-//! A `std` não expõe o equivalente de `getrusage`; `libc` é só a ligação com
-//! essa chamada de sistema. Vive no `app/`: o `nucleo/` segue sem dependência.
+//! `std` does not expose the equivalent of `getrusage`; `libc` is only the
+//! binding to that system call. Lives in `app/`: the `domain/` stays dependency-free.
 //!
-//! `RUSAGE_SELF` soma o processo inteiro, todas as threads (em Linux e em
-//! macOS). O tempo de CPU é `ru_utime + ru_stime`.
+//! `RUSAGE_SELF` sums the whole process, all threads (on Linux and on
+//! macOS). The CPU time is `ru_utime + ru_stime`.
 
 use std::time::Duration;
 
-fn de_timeval(tv: libc::timeval) -> Duration {
-    // `tv_sec`/`tv_usec` nunca são negativos para tempo de CPU; o piso em zero
-    // evita qualquer conversão com sinal.
-    let segundos = u64::try_from(tv.tv_sec).unwrap_or(0);
+fn from_timeval(tv: libc::timeval) -> Duration {
+    // `tv_sec`/`tv_usec` are never negative for CPU time; the floor at zero
+    // avoids any signed conversion.
+    let seconds = u64::try_from(tv.tv_sec).unwrap_or(0);
     let micros = u32::try_from(tv.tv_usec).unwrap_or(0);
-    Duration::new(segundos, micros.saturating_mul(1_000))
+    Duration::new(seconds, micros.saturating_mul(1_000))
 }
 
-/// Tempo de CPU (usuário + sistema) consumido pelo processo até agora.
-pub fn tempo_cpu_processo() -> Duration {
-    // SAFETY: `rusage` é um struct de inteiros, válido zerado; `getrusage`
-    // só escreve nele e `RUSAGE_SELF` é um argumento sempre válido.
-    let mut uso: libc::rusage = unsafe { std::mem::zeroed() };
-    let codigo = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut uso) };
-    if codigo != 0 {
-        return Duration::ZERO;
+/// CPU time (user + system) consumed by the process so far, or `None` when
+/// the system does not report it. Never `Duration::ZERO` in place of the
+/// failure: zero is a measurement, and the failure is "unknown" (10.1).
+pub fn process_cpu_time() -> Option<Duration> {
+    // SAFETY: `rusage` is a struct of integers, valid zeroed; `getrusage`
+    // only writes to it and `RUSAGE_SELF` is an always-valid argument.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let code = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if code != 0 {
+        return None;
     }
-    de_timeval(uso.ru_utime) + de_timeval(uso.ru_stime)
+    Some(from_timeval(usage.ru_utime) + from_timeval(usage.ru_stime))
 }
 
 #[cfg(test)]
-mod testes {
+mod tests {
     use super::*;
     use std::time::Instant;
 
-    fn ocupar(duracao: Duration) -> u64 {
-        let inicio = Instant::now();
-        let mut acumulador = 0u64;
-        while inicio.elapsed() < duracao {
-            acumulador = std::hint::black_box(acumulador.wrapping_mul(31).wrapping_add(7));
+    fn spin(duration: Duration) -> u64 {
+        let start = Instant::now();
+        let mut accumulator = 0u64;
+        while start.elapsed() < duration {
+            accumulator = std::hint::black_box(accumulator.wrapping_mul(31).wrapping_add(7));
         }
-        acumulador
+        accumulator
     }
 
     #[test]
-    fn cpu_cresce_com_trabalho_mensuravel() {
-        let antes = tempo_cpu_processo();
-        std::hint::black_box(ocupar(Duration::from_millis(50)));
-        let depois = tempo_cpu_processo();
-        assert!(depois > antes, "antes={antes:?} depois={depois:?}");
+    fn cpu_grows_with_measurable_work() {
+        let before = process_cpu_time().expect("getrusage");
+        std::hint::black_box(spin(Duration::from_millis(50)));
+        let after = process_cpu_time().expect("getrusage");
+        assert!(after > before, "before={before:?} after={after:?}");
     }
 
     #[test]
-    fn cpu_inclui_o_trabalho_de_outras_threads() {
-        let antes = tempo_cpu_processo();
-        let fio = std::thread::spawn(|| ocupar(Duration::from_millis(100)));
-        std::hint::black_box(fio.join().expect("thread"));
-        let consumido = tempo_cpu_processo() - antes;
-        // A thread principal dormiu em `join`: o que subiu veio da outra thread.
+    fn cpu_includes_the_work_of_other_threads() {
+        let before = process_cpu_time().expect("getrusage");
+        let handle = std::thread::spawn(|| spin(Duration::from_millis(100)));
+        std::hint::black_box(handle.join().expect("thread"));
+        let consumed = process_cpu_time().expect("getrusage") - before;
+        // The main thread slept in `join`: what went up came from the other thread.
         assert!(
-            consumido >= Duration::from_millis(50),
-            "consumido={consumido:?}"
+            consumed >= Duration::from_millis(50),
+            "consumed={consumed:?}"
         );
     }
 }

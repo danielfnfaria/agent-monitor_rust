@@ -16,7 +16,7 @@ só pode ser verificado quando existir o que renderizar.
 
 ## What Changes
 
-- **TUI em `ratatui` + `crossterm`**, num crate ou módulo do `app/`; o `nucleo/` continua
+- **TUI em `ratatui` + `crossterm`**, num crate ou módulo do `app/`; o `domain/` continua
   puro, sem conhecer terminal.
 - **Composição da tela**: nó da sessão principal, árvore de agentes em execução, painel de
   log e rodapé com barra de status.
@@ -62,7 +62,7 @@ Nenhuma. As duas capabilities da tela já existem e são o critério de aceite.
 - **Novo**: `ratatui` e `crossterm` no `app/`, mais `proptest` como **dev-dependency** (a
   propriedade da degradação — "se algo está oculto, não há espaço para mais um" — é o teste
   que pega os achados 10 e 11); módulos de layout, desenho e tema.
-- **Inalterado**: o `nucleo/` segue com `chrono` como única dependência e sem acesso a
+- **Inalterado**: o `domain/` segue com `chrono` como única dependência e sem acesso a
   terminal, disco ou relógio. A direção da dependência continua sendo fato do `Cargo.toml`.
 - **Substituído**: a CLI provisória de `main.rs`; os quatro testes que usam
   `CARGO_BIN_EXE_app` acompanham. O binário passa a ter nome próprio em vez de `app`.

@@ -8,7 +8,7 @@ Resolve qual tema o painel usa: por padrão a paleta do próprio terminal, e qua
 
 ### Requirement: Localização do arquivo de configuração
 
-O sistema SHALL procurar a configuração em `<diretório de configuração>/opencow/config.toml`, onde o diretório de configuração é o declarado pela variável de ambiente `XDG_CONFIG_HOME` quando definida e não vazia, e `~/.config` caso contrário.
+O sistema SHALL procurar a configuração em `<diretório de configuração>/agent-monitor/config.toml`, onde o diretório de configuração é o declarado pela variável de ambiente `XDG_CONFIG_HOME` quando definida e não vazia, e `~/.config` caso contrário.
 
 A ausência do arquivo SHALL ser o caso normal, não um erro.
 
@@ -19,12 +19,14 @@ A ausência do arquivo SHALL ser o caso normal, não um erro.
 
 #### Scenario: Diretório de configuração redefinido
 
-- **WHEN** `XDG_CONFIG_HOME` aponta para um diretório que contém `opencow/config.toml`
+- **WHEN** `XDG_CONFIG_HOME` aponta para um diretório que contém `agent-monitor/config.toml`
 - **THEN** é esse arquivo que vale, e não o de `~/.config`
 
 ### Requirement: Tema padrão herdado do terminal
 
-Na ausência de tema configurado, o sistema SHALL usar as cores do terminal do usuário, de modo que o painel acompanhe a paleta e a luminosidade já configuradas ali, em vez de impor cores próprias.
+Na ausência de tema configurado, o sistema SHALL usar as cores do terminal do usuário, de modo que o painel acompanhe a paleta e a luminosidade já configuradas ali, em vez de impor cores próprias. Frente e fundo SHALL ser herdados do terminal em **todas as regiões, exceto a barra de título e a barra de status**.
+
+A barra de título e a barra de status SHALL receber um fundo próprio, que destaca os rótulos do resto do painel. Esse fundo SHALL ser uma cor **ANSI nomeada**, nunca indexada nem RGB, de modo que ainda venha da paleta do usuário. O texto sobre ele SHALL usar uma cor ANSI clara e SHALL NOT usar a cor de reset, para que a faixa continue legível em terminal de fundo claro.
 
 #### Scenario: Terminal claro
 
@@ -35,6 +37,11 @@ Na ausência de tema configurado, o sistema SHALL usar as cores do terminal do u
 
 - **WHEN** o usuário troca a paleta do emulador de terminal
 - **THEN** o painel passa a usar as cores novas, sem alteração de configuração do próprio painel
+
+#### Scenario: Faixa de título e de status legível em qualquer terminal
+
+- **WHEN** o usuário não configurou tema e o terminal usa fundo claro ou escuro
+- **THEN** a barra de título e a barra de status têm fundo de cor ANSI nomeada e texto de cor ANSI clara, nunca de reset, e continuam legíveis; todas as demais regiões mantêm frente e fundo do terminal
 
 ### Requirement: Temas declarados pelo usuário
 

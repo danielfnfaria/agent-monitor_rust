@@ -1,96 +1,202 @@
-use app::descoberta::{Pedido, resolver};
-use app::headless::{self, Config};
-use std::path::{Path, PathBuf};
+use app::cli::{self, Command, Target};
+use app::cpu::process_cpu_time;
+use app::discovery::{ChosenSession, resolve};
+use app::headless;
+use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL};
+use app::polling::POLL_INTERVAL;
+use app::tui::config::config_from_environment;
+use app::tui::cpu_meter::Meter;
+use app::tui::event_loop::{self, Parameters};
+use app::tui::frame::{reset_slow_path_counter, strings_on_slow_path};
+use app::tui::terminal::{Guard, RealEnvironment, install_panic_hook, install_signal_handlers};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const USO: &str = "uso: app [--arquivo CAMINHO | --sessao ID | --projeto DIR] [--root DIR]\n       app --headless [--duration S] [--interval MS] [--sem-recalculo] [--silencioso] [ALVO]\n       ALVO: caminho de um transcript .jsonl, ou identificador de sessão";
+/// What the panel measured about itself (`--stats`).
+struct Measure {
+    /// Wall time of the loop, without the initial load.
+    window: Duration,
+    /// Strings that entered the expensive width path (D5) inside the loop.
+    expensive_measures: u64,
+    /// CPU consumed until the loop started (history load and opening).
+    load: Option<Duration>,
+    /// CPU consumed inside the loop; `None` if the system did not report it.
+    steady_state: Option<Duration>,
+}
+
+fn rate(draws_per_second: Option<f64>) -> String {
+    draws_per_second.map_or_else(|| "n/a".to_owned(), |t| format!("{t:.2}/s"))
+}
+
+/// A single line, on `stderr`: the loop's average CPU (percentage of one core,
+/// the same method as the title bar indicator), window, initial load
+/// separately and draws per regime.
+fn statistics_line(m: &Measure, s: &event_loop::Outcome) -> String {
+    let cpu = m.steady_state.filter(|_| !m.window.is_zero()).map_or_else(
+        || "unknown".to_owned(),
+        |c| format!("{:.2}%", c.as_secs_f64() / m.window.as_secs_f64() * 100.0),
+    );
+    let load = m.load.map_or_else(
+        || "unknown".to_owned(),
+        |c| format!("{:.3} s", c.as_secs_f64()),
+    );
+    format!(
+        "statistics: cpu {cpu} of one core | window {:.1} s | initial load {load} of CPU (outside the window) | strings in the expensive width path {} ({:.0}/s) | draws {} (busy {} in {:.1} s = {}; idle {} in {:.1} s = {})",
+        m.window.as_secs_f64(),
+        m.expensive_measures,
+        m.expensive_measures as f64 / m.window.as_secs_f64().max(f64::EPSILON),
+        s.draws,
+        s.busy.draws,
+        s.busy.time.as_secs_f64(),
+        rate(s.busy.draws_per_second()),
+        s.idle.draws,
+        s.idle.time.as_secs_f64(),
+        rate(s.idle.draws_per_second()),
+    )
+}
+
+/// Usage error (invalid argument): code 2. The other errors: code 1.
+enum Failure {
+    Usage(String),
+    Execution(String),
+}
 
 fn main() -> ExitCode {
-    match executar() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(mensagem) => {
-            eprintln!("{mensagem}");
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(Failure::Usage(message)) => {
+            eprintln!("{message}");
             ExitCode::from(2)
         }
-    }
-}
-
-fn executar() -> Result<(), String> {
-    let mut pedido = Pedido {
-        diretorio_corrente: std::env::current_dir().map_err(|e| e.to_string())?,
-        ..Pedido::default()
-    };
-    let mut root: Option<PathBuf> = None;
-    let mut headless = false;
-    let mut config = Config::padrao(Duration::from_secs(10));
-    let mut args = std::env::args().skip(1);
-    while let Some(flag) = args.next() {
-        let mut valor = || {
-            args.next()
-                .ok_or_else(|| format!("{flag} exige um valor\n{USO}"))
-        };
-        match flag.as_str() {
-            "--arquivo" => pedido.arquivo = Some(PathBuf::from(valor()?)),
-            "--sessao" => pedido.sessao = Some(valor()?),
-            "--projeto" => pedido.projeto = Some(PathBuf::from(valor()?)),
-            "--root" => root = Some(PathBuf::from(valor()?)),
-            "--headless" => headless = true,
-            "--duration" => config.duracao = segundos(&valor()?)?,
-            "--interval" => config.intervalo = milissegundos(&valor()?)?,
-            "--sem-recalculo" => config.recalcular = false,
-            "--silencioso" => config.por_rodada = false,
-            alvo if !alvo.starts_with("--") => {
-                if Path::new(alvo).is_file() {
-                    pedido.arquivo = Some(PathBuf::from(alvo));
-                } else {
-                    pedido.sessao = Some(alvo.to_owned());
-                }
-            }
-            outro => return Err(format!("argumento desconhecido: {outro}\n{USO}")),
+        Err(Failure::Execution(message)) => {
+            eprintln!("{message}");
+            ExitCode::from(1)
         }
     }
-    let root = match root {
-        Some(r) => r,
-        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME não definido; use --root")?)
-            .join(".claude"),
-    };
-    let escolhida = resolver(&root, &pedido).map_err(|e| e.to_string())?;
-    if headless {
-        let saida = &mut std::io::stdout().lock();
-        headless::executar(&escolhida.caminho, &config, saida).map_err(|e| match e.kind() {
-            std::io::ErrorKind::PermissionDenied => {
-                format!(
-                    "sem permissão de leitura em {}",
-                    escolhida.caminho.display()
-                )
-            }
-            _ => format!("erro ao ler {}: {e}", escolhida.caminho.display()),
-        })?;
-        return Ok(());
+}
+
+fn run() -> Result<u8, Failure> {
+    let current = std::env::current_dir().map_err(|e| Failure::Execution(e.to_string()))?;
+    let command = cli::parse(std::env::args().skip(1), current).map_err(Failure::Usage)?;
+    match command {
+        Command::Help => {
+            print!("{}", cli::help_text());
+            Ok(0)
+        }
+        Command::Version => {
+            println!("{}", cli::version_text());
+            Ok(0)
+        }
+        Command::Headless(target, config) => {
+            let chosen = choose(&target)?;
+            let out = &mut io::stdout().lock();
+            headless::run(&chosen.path, &config, out)
+                .map_err(|e| Failure::Execution(read_error(&chosen, &e)))?;
+            Ok(0)
+        }
+        Command::Panel(target, statistics) => panel(&target, statistics),
     }
-    println!(
-        "sessão escolhida: {} ({})",
-        escolhida.sessao.as_str(),
-        escolhida.caminho.display()
-    );
-    Ok(())
 }
 
-fn segundos(texto: &str) -> Result<Duration, String> {
-    texto
-        .parse::<f64>()
-        .ok()
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(Duration::from_secs_f64)
-        .ok_or_else(|| format!("duração inválida: {texto}\n{USO}"))
+fn choose(target: &Target) -> Result<ChosenSession, Failure> {
+    let root = match &target.root {
+        Some(r) => r.clone(),
+        None => PathBuf::from(
+            std::env::var_os("HOME")
+                .ok_or_else(|| Failure::Execution("HOME not set; use --root".to_owned()))?,
+        )
+        .join(".claude"),
+    };
+    resolve(&root, &target.request).map_err(|e| Failure::Execution(e.to_string()))
 }
 
-fn milissegundos(texto: &str) -> Result<Duration, String> {
-    texto
-        .parse::<u64>()
-        .ok()
-        .filter(|ms| *ms > 0)
-        .map(Duration::from_millis)
-        .ok_or_else(|| format!("intervalo inválido: {texto}\n{USO}"))
+fn read_error(chosen: &ChosenSession, e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => {
+            format!("no read permission on {}", chosen.path.display())
+        }
+        _ => format!("error reading {}: {e}", chosen.path.display()),
+    }
+}
+
+fn panel(target: &Target, statistics: bool) -> Result<u8, Failure> {
+    let chosen = choose(target)?;
+    // Without an interactive terminal, the escape sequences would end up in a file
+    // or pipe: refuses with a readable line.
+    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+        return Err(Failure::Execution(
+            "the panel needs an interactive terminal (input and output); use --headless for text output"
+                .to_owned(),
+        ));
+    }
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let configuracao = config_from_environment(xdg.as_deref(), home.as_deref());
+
+    // The history load comes before taking over the terminal: an error here
+    // comes out on the normal screen, readable.
+    let (mut poller, mut observer) = Observer::start(
+        &chosen.path,
+        POLL_INTERVAL,
+        STALENESS_INTERVAL,
+        DEFAULT_LOG_CAP,
+    )
+    .map_err(|e| Failure::Execution(read_error(&chosen, &e)))?;
+
+    let parameters = Parameters {
+        frame_rate: configuracao.frame_rate,
+        theme: configuracao.theme,
+        config_warnings: configuracao
+            .warnings
+            .into_iter()
+            .map(|a| a.message)
+            .collect(),
+    };
+    let terminal_failure = |e: io::Error| Failure::Execution(format!("terminal error: {e}"));
+
+    install_panic_hook();
+    install_signal_handlers();
+    let output = {
+        let _guarda = Guard::enter().map_err(terminal_failure)?;
+        let mut terminal =
+            Terminal::new(CrosstermBackend::new(io::stdout())).map_err(terminal_failure)?;
+        let mut environment = RealEnvironment::new();
+        let mut meter = Meter::of_process();
+        // The statistics window starts here: the history load and the opening
+        // of the terminal have already passed and do not enter the steady state.
+        reset_slow_path_counter();
+        let cpu_start = process_cpu_time();
+        let start = Instant::now();
+        let loop_output = event_loop::run(
+            &mut terminal,
+            &mut environment,
+            &mut poller,
+            &mut observer,
+            &mut meter,
+            &parameters,
+        )
+        .map_err(terminal_failure)?;
+        let window = start.elapsed();
+        let expensive_measures = strings_on_slow_path();
+        let cpu_end = process_cpu_time();
+        // `terminal` and the guard go out of scope here: the terminal is restored before any printing.
+        (
+            loop_output,
+            Measure {
+                window,
+                expensive_measures,
+                load: cpu_start,
+                steady_state: cpu_start.zip(cpu_end).map(|(a, b)| b.saturating_sub(a)),
+            },
+        )
+    };
+    let (output, measure) = output;
+    if statistics {
+        eprintln!("{}", statistics_line(&measure, &output));
+    }
+    Ok(u8::try_from(output.code).unwrap_or(1))
 }

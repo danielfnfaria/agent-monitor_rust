@@ -1,0 +1,9 @@
+# Mechanical guard for what Cargo.toml does not block (D1): the domain does not touch
+# the filesystem or the system clock.
+disallowed-types = ["std::fs::File"]
+disallowed-methods = [
+    "std::fs::read_to_string",
+    "std::fs::metadata",
+    "std::time::SystemTime::now",
+    "std::time::Instant::now",
+]

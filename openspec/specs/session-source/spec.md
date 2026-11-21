@@ -93,7 +93,9 @@ O estado de um sub-agente SHALL ser um de quatro valores: **em execução**, **c
 
 Os metadados do Claude Code só registram a conclusão **depois** que o agente termina: enquanto ele roda, o campo de conclusão não existe. Portanto a ausência desse campo SHALL ser lida como agente **em execução**, e não como estado indeterminado.
 
-Um agente sem registro de conclusão cujo transcript não recebe escrita há mais que o **intervalo de obsolescência** SHALL passar a **desconhecido**, para que um agente que morreu sem registrar o fim não permaneça indefinidamente como ativo. O intervalo de obsolescência SHALL ser configurável e SHALL ter como padrão cinco minutos.
+O **sinal de vida** de um sub-agente SHALL ser o mais recente entre o instante da última escrita no transcript dele e o instante da última escrita nos metadados dele. A reescrita dos metadados é, em si, sinal de vida: o Claude Code reescreve os metadados sem o campo de conclusão quando retoma um agente, antes de ele voltar a escrever no transcript.
+
+Um agente sem registro de conclusão cujo sinal de vida é mais antigo que o **intervalo de obsolescência** SHALL passar a **desconhecido**, para que um agente que morreu sem registrar o fim não permaneça indefinidamente como ativo. O intervalo de obsolescência SHALL ser configurável e SHALL ter como padrão cinco minutos.
 
 O sistema SHALL NOT tratar estado desconhecido como "em execução".
 
@@ -128,13 +130,18 @@ Sub-agentes que surgirem durante a observação SHALL aparecer sem reinício do 
 
 #### Scenario: Agente ainda rodando
 
-- **WHEN** os metadados do sub-agente não registram conclusão e o transcript dele recebeu escrita dentro do intervalo de obsolescência
+- **WHEN** os metadados do sub-agente não registram conclusão e o sinal de vida dele (a escrita mais recente entre transcript e metadados) está dentro do intervalo de obsolescência
 - **THEN** o estado exposto é "em execução", e o agente é contado como ativo
 
 #### Scenario: Agente sem sinal de vida
 
-- **WHEN** os metadados do sub-agente não registram conclusão e o transcript dele não recebe escrita há mais que o intervalo de obsolescência
+- **WHEN** os metadados do sub-agente não registram conclusão e nem o transcript nem os metadados dele recebem escrita há mais que o intervalo de obsolescência
 - **THEN** o estado exposto é "desconhecido", e o agente não é contado como em execução
+
+#### Scenario: Agente retomado
+
+- **WHEN** os metadados de um sub-agente já concluído são reescritos sem o registro de conclusão e o transcript dele não recebe escrita há mais que o intervalo de obsolescência, mas a reescrita dos metadados está dentro desse intervalo
+- **THEN** o estado exposto é "em execução", e o agente é contado como ativo
 
 ### Requirement: Estado derivado da sessão
 

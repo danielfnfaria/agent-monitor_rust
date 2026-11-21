@@ -1,62 +1,136 @@
 # agent-monitor (Rust)
 
-Port em Rust do **opencow**: um painel de terminal que observa, ao vivo, uma sessão do
-Claude Code — a sessão principal, a árvore de agentes em execução, um log de eventos e uma
-barra de status. Somente leitura: lê os transcripts de `~/.claude/projects/` e nunca
-escreve neles.
+A Rust port of **opencow**: a terminal panel that watches a Claude Code session live — the
+main session, the tree of running agents, an event log, and a status bar. **Read-only**: it
+reads the transcripts under `~/.claude/projects/` and never writes anything there.
 
-**Aqui ainda não há código.** Este diretório contém o que vale mais que o código: o
-contrato de comportamento, os dados de teste e as armadilhas já descobertas.
+The port exists for one reason: the Python original spends about 11% of a core, and roughly
+10 of those points are rendering. See `docs/DESEMPENHO.md`.
 
-## O que está aqui
+## Build and run
 
-| Caminho | O que é |
+```sh
+cargo build --release
+./target/release/agent-monitor           # watches the most recent session of the current project
+```
+
+To install it for daily use (lands in `~/.cargo/bin/agent-monitor`, and `--force` updates it):
+
+```sh
+cargo install --path app --locked
+agent-monitor                            # from any project directory
+```
+
+```
+usage: agent-monitor [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]
+       agent-monitor --headless [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]
+       agent-monitor --help | --version
+```
+
+`--stats` prints, on exit and after the terminal is restored, the average CPU of the panel
+itself. `--headless` prints the observed state as text, without a TUI — useful for checking
+what the panel reads without looking at it.
+
+| Key | What it does |
 | --- | --- |
-| `openspec/specs/` | **O contrato.** 3 capabilities, 21 requisitos, 71 cenários — comportamento, não implementação. Agnóstico de linguagem. |
-| `tests/fixtures/` | Transcripts reais **anonimizados**: hierarquia de 3 níveis, agente interrompido, agente sem metadados, JSON inválido, linha truncada, tipo desconhecido. |
-| `docs/PLATAFORMA.md` | O que o Claude Code grava em disco, medido — e as três armadilhas do formato. |
-| `docs/ACHADOS.md` | Os 19 defeitos que a implementação em Python cometeu, com o teste que pega cada um. |
-| `docs/DESEMPENHO.md` | Por que este port existe: onde estão os ~11% de CPU, e o alvo. |
-| `referencia/changes-archive/` | As duas changes da implementação original (proposta, design, specs, tarefas), como histórico de decisão. |
+| `q`, `Esc`, `Ctrl+C` | quit |
+| `p` | pause or resume log scrolling |
+| `?` | show or hide the help |
+| `[` `]` | move the graph/log divider by 1 line |
+| `{` `}` | move the divider by 5 lines |
+| `/` | open the command console |
 
-## Por onde começar
+The divider also takes the mouse: press on the dotted rule and drag.
 
-1. **Leia `docs/PLATAFORMA.md` antes de qualquer código.** Metade dos bugs do projeto
-   original veio de interpretar errado o formato — inclusive uma regra que eu escrevi na
-   spec e tive de corrigir depois de ver uma sessão real.
-2. **Leia `openspec/specs/`.** São o critério de aceite. Cada cenário é um teste.
-3. **Leia `docs/ACHADOS.md`.** Um port não herda o código, mas herda as armadilhas.
-4. Crie a primeira change com `openspec` e planeje a partir das specs, em vez de traduzir
-   o Python linha a linha.
+The console commands the panel, never the observed session: nothing is sent to it and nothing
+under `~/.claude` is written. It has one command, `color`. `color pink` paints the outline and
+the log ruler; `color default` goes back to the theme; `color auto` undoes the choice, and the
+outline follows the color the session itself picked with `/color`. A refused name keeps the
+console open and changes nothing. `Esc` closes it, `Ctrl+C` still quits, and the color in
+effect is named in the status bar, because color is never the only carrier.
 
-## Stack sugerida
+## What it costs
 
-- **[ratatui](https://ratatui.rs)** para a TUI, com `crossterm` como backend.
-- `serde_json` para os transcripts — com tolerância a campo desconhecido, que é a regra,
-  não a exceção.
-- `notify` **ou** sondagem simples: a medição do original mostra que a leitura custa
-  menos de 1% de um núcleo em Python, então sondagem a 200 ms já é barata o bastante.
-  Não complique por causa de um custo que não existe.
-- Nada de dependência para medir CPU própria: o equivalente de `getrusage` resolve.
+Measured as process CPU over wall time, as a percentage of one core, via
+`getrusage(RUSAGE_SELF)` — not sampled from the outside.
 
-## O que o port **não** deve herdar
+| Situation | CPU | Draws / 12 s |
+| --- | --- | --- |
+| Idle session, no live agent | 0.08% | 2 |
+| Idle session, agents working | 0.20% | 48 |
+| Busy session | 0.20% | 48 |
+| *Python original, total* | *~11%* | — |
 
-- A escolha de reconstruir o canvas inteiro a cada quadro — é a origem dos ~10% de
-  renderização. Redesenho incremental desde o início.
-- A medida de largura de célula caractere a caractere.
-- A linha de comando reconstruída no rodapé, que foi removida por mostrar dedução como se
-  fosse observação.
+Idle costs almost nothing because the panel does not redraw when nothing changed and
+nothing is animating. The middle row is the point: when agents are working the session
+itself may be idle, and the screen still has to move.
 
-## Regras que não são negociáveis
+## Layout
 
-Vêm das specs e valem em qualquer linguagem:
+Two crates, and the split is the main architectural decision:
 
-- **Somente leitura.** Nunca criar, alterar ou remover nada sob `~/.claude`.
-- **Nada de progresso inventado.** O Claude Code não informa quanto de uma tarefa foi
-  feito; qualquer percentual na tela seria mentira.
-- **Campo ausente aparece como desconhecido**, nunca preenchido com um padrão que o faça
-  parecer conhecido.
-- **A cor nunca sozinha.** Tudo que a cor comunica existe também em texto, com uma única
-  exceção documentada no último degrau de degradação.
-- **Privacidade.** Prompts e resultados de ferramenta entram no log como resumo de uma
-  linha; o corpo integral nunca vai para a tela.
+| Crate | What it holds | Dependencies |
+| --- | --- | --- |
+| `domain/` | Events, fold, tree, session, log, state. **Pure**: no I/O, no clock, no terminal. | `chrono` |
+| `app/` | Everything that touches the world: reading, polling, discovery, CPU, CLI, TUI. | `serde_json`, `toml`, `libc`, `ratatui`, `crossterm`, … |
+
+Purity is not an honour system: `domain/clippy.toml` forbids `std::fs`, `SystemTime::now`
+and `Instant::now` inside the crate, and the lint fails the build. Time and files enter
+`domain` as injected values, which is also what makes the whole fold testable without a
+disk.
+
+One name deserves explaining: the crate is `domain` and not `core` because a local crate
+named `core` shadows the standard one and breaks `core::mem::swap` with E0433. We found
+that the expensive way.
+
+## Rules that do not bend
+
+They come from the specs and hold in any language:
+
+- **Read-only.** Never create, change, or delete anything under `~/.claude`. There is a
+  test that runs the whole TUI loop over a static copy and compares tree, sizes and mtimes.
+- **No invented progress.** Claude Code does not report how much of a task is done; any
+  percentage on screen would be a lie.
+- **A missing field reads as unknown**, never as a default dressed up as real.
+- **Colour is never the only carrier.** Everything colour says also exists as text, with a
+  single documented exception at the last degradation step.
+- **Privacy.** Prompts and tool results enter the log as a one-line summary, with the
+  omitted size shown; the full body never reaches the screen.
+- **Derive from mutable sources, accumulate only over append-only *and distinct* ones.**
+  Token usage repeats across lines sharing a `message.id`; summing it inflated the count by
+  2.5×.
+
+## Theme
+
+With no configuration the panel inherits the terminal's foreground and background, with one
+exception: the title and status bars get their own background, an ANSI named colour, so they
+stay readable on light and dark terminals alike. To override, write
+`<config dir>/agent-monitor/config.toml` (`$XDG_CONFIG_HOME` when set, else `~/.config`).
+
+## Where to look
+
+| Path | What it is |
+| --- | --- |
+| `openspec/specs/` | **The contract**, in Portuguese. Behaviour, not implementation. Each scenario is a test. |
+| `openspec/changes/` | Proposals, designs and task lists, in Portuguese. |
+| `docs/PLATAFORMA.md` | What Claude Code writes to disk, measured — and the pitfalls of the format. |
+| `docs/ACHADOS.md` | The 19 defects of the Python implementation, with the test that catches each. |
+| `docs/DESEMPENHO.md` | Where the Python version's CPU goes, and the target for this one. |
+| `tests/fixtures/` | Real, anonymised transcripts: 3-level hierarchy, stopped agent, agent without metadata, invalid JSON, truncated line, unknown type. |
+| `referencia/` | The original implementation's archived changes, kept as a record of decisions. |
+
+The specs and the planning documents are deliberately in Portuguese; the code, the interface
+and these docs are in English.
+
+## Tests
+
+```sh
+cargo test --workspace     # 343 tests
+./scripts/lint.sh          # clippy for domain and for the workspace
+cargo fmt --all --check
+```
+
+Two habits are worth keeping if you touch this: a test that does not fail against the old
+code proves nothing, so sabotage it once and watch it go red; and an invariant between two
+constants belongs in `const _: () = assert!(…)`, not in a test, where the compiler folds it
+away and the assertion silently passes forever.

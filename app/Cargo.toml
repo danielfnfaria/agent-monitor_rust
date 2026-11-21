@@ -4,8 +4,17 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "agent-monitor"
+path = "src/main.rs"
+
+[features]
+# Só para o teste de binário da restauração do terminal em pânico (13.3).
+# Desligada por padrão: o binário normal não tem como entrar em pânico de propósito.
+panic-test = []
+
 [dependencies]
-nucleo = { path = "../nucleo" }
+domain = { path = "../domain" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

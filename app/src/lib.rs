@@ -1,12 +1,13 @@
-//! Adapters do observador: tudo que toca disco, JSON e o formato interno do Claude Code.
+//! Observer adapters: everything that touches disk, JSON and Claude Code's internal format.
 
+pub mod cli;
 pub mod cpu;
-pub mod descoberta;
+pub mod discovery;
 pub mod headless;
-pub mod leitor;
-pub mod nos;
-pub mod observador;
-pub mod resumo;
-pub mod sondagem;
-pub mod traducao;
+pub mod nodes;
+pub mod observer;
+pub mod polling;
+pub mod reader;
+pub mod summary;
+pub mod translation;
 pub mod tui;

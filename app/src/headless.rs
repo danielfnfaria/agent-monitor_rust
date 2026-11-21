@@ -1,10 +1,10 @@
-//! Modo headless (11.1) e medição de CPU (11.4, D8): observa um transcript,
-//! imprime um resumo por rodada e mede o custo da leitura.
+//! Headless mode (11.1) and CPU measurement (11.4, D8): observes a transcript,
+//! prints a summary per round and measures the cost of reading.
 
-use crate::cpu::tempo_cpu_processo;
-use crate::observador::{Observador, agora};
+use crate::cpu::process_cpu_time;
+use crate::observer::{Observer, now};
 use chrono::TimeDelta;
-use nucleo::Tokens;
+use domain::Tokens;
 use std::io::{self, Write};
 use std::path::Path;
 use std::thread;
@@ -12,152 +12,163 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub duracao: Duration,
-    pub intervalo: Duration,
-    pub obsolescencia: TimeDelta,
-    pub teto_log: usize,
-    /// `false` pula o estado derivado (árvore, contagens, ocupada) para medir
-    /// o custo do recálculo por diferença (D4).
-    pub recalcular: bool,
-    /// `false` imprime só o resumo final (a impressão também custa CPU).
-    pub por_rodada: bool,
+    pub duration: Duration,
+    pub interval: Duration,
+    pub staleness: TimeDelta,
+    pub log_cap: usize,
+    /// `false` skips the derived state (tree, counts, busy) to measure the
+    /// cost of recalculation by difference (D4).
+    pub recalculate: bool,
+    /// `false` prints only the final summary (printing also costs CPU).
+    pub per_round: bool,
 }
 
 impl Config {
-    pub fn padrao(duracao: Duration) -> Self {
+    pub fn defaults(duration: Duration) -> Self {
         Self {
-            duracao,
-            intervalo: crate::sondagem::INTERVALO_SONDAGEM,
-            obsolescencia: crate::observador::INTERVALO_OBSOLESCENCIA,
-            teto_log: crate::observador::TETO_LOG_PADRAO,
-            recalcular: true,
-            por_rodada: true,
+            duration,
+            interval: crate::polling::POLL_INTERVAL,
+            staleness: crate::observer::STALENESS_INTERVAL,
+            log_cap: crate::observer::DEFAULT_LOG_CAP,
+            recalculate: true,
+            per_round: true,
         }
     }
 }
 
-/// Números da medição, no método do Python: CPU do processo sobre tempo de parede.
+/// Measurement numbers, using the Python method: process CPU over wall time.
 #[derive(Debug, Clone, Copy)]
-pub struct Medicao {
-    /// Rodadas de sondagem depois da carga (a carga não conta).
-    pub rodadas: u64,
-    pub parede: Duration,
-    /// CPU do processo na janela inteira (carga incluída).
-    pub cpu_total: Duration,
-    /// CPU só da carga do histórico (primeira rodada).
-    pub cpu_carga: Duration,
-    /// CPU gasta dentro das rodadas de sondagem (sem a carga e sem dormir).
-    pub cpu_rodadas: Duration,
+pub struct Measurement {
+    /// Polling rounds after the load (the load does not count).
+    pub rounds: u64,
+    pub wall: Duration,
+    /// Process CPU over the whole window (load included); `None` = the system
+    /// did not report it (unknown, never zero).
+    pub cpu_total: Option<Duration>,
+    /// CPU of the history load only (first round).
+    pub cpu_load: Option<Duration>,
+    /// CPU spent inside the polling rounds (without the load and without sleeping).
+    pub cpu_rounds: Option<Duration>,
 }
 
-impl Medicao {
-    /// Percentual de **um** núcleo na janela: CPU ÷ parede.
-    pub fn percentual_de_um_nucleo(&self) -> f64 {
-        let parede = self.parede.as_secs_f64();
-        if parede == 0.0 {
-            0.0
-        } else {
-            self.cpu_total.as_secs_f64() / parede * 100.0
-        }
-    }
-
-    pub fn ms_por_rodada(&self) -> f64 {
-        if self.rodadas == 0 {
-            0.0
-        } else {
-            self.cpu_rodadas.as_secs_f64() * 1_000.0 / self.rodadas as f64
-        }
-    }
+/// Difference between two CPU readings; unknown if either failed.
+fn difference(after: Option<Duration>, before: Option<Duration>) -> Option<Duration> {
+    Some(after?.saturating_sub(before?))
 }
 
-fn linha_de_resumo(rodada: u64, observador: &Observador, recalcular: bool) -> String {
-    let t: Tokens = observador.estado().tokens();
-    let tokens = format!(
-        "tokens entrada={} saída={} cache_leitura={} cache_criação={}",
-        t.entrada, t.saida, t.cache_leitura, t.cache_criacao
-    );
-    let nao_reconhecidas = observador.estado().nao_reconhecidas();
-    if !recalcular {
-        return format!(
-            "rodada {rodada}: (sem recálculo) | {tokens} | não reconhecidas={nao_reconhecidas}"
-        );
-    }
-    let agora = agora();
-    let c = observador.arvore(agora).contagem();
-    let ocupada = if observador.ocupada(agora) {
-        "ocupada"
-    } else {
-        "ociosa"
-    };
-    format!(
-        "rodada {rodada}: agentes em_execução={} concluídos={} interrompidos={} desconhecidos={} | sessão {ocupada} | {tokens} | não reconhecidas={nao_reconhecidas}",
-        c.em_execucao, c.concluidos, c.interrompidos, c.desconhecidos
+fn in_ms(cpu: Option<Duration>) -> String {
+    cpu.map_or_else(
+        || "unavailable".to_owned(),
+        |d| format!("{:.1}ms", d.as_secs_f64() * 1_000.0),
     )
 }
 
-/// Observa `transcript` por `config.duracao`. Erros de leitura da carga
-/// inicial são fatais; falhas de rodada são impressas e a observação segue.
-pub fn executar(transcript: &Path, config: &Config, saida: &mut impl Write) -> io::Result<Medicao> {
-    let inicio_parede = Instant::now();
-    let cpu_inicio = tempo_cpu_processo();
-
-    let (mut sondador, mut observador) = Observador::iniciar(
-        transcript,
-        config.intervalo,
-        config.obsolescencia,
-        config.teto_log,
-    )?;
-    let cpu_carga = tempo_cpu_processo().saturating_sub(cpu_inicio);
-    if config.por_rodada {
-        writeln!(
-            saida,
-            "{}",
-            linha_de_resumo(0, &observador, config.recalcular)
-        )?;
+impl Measurement {
+    /// Percentage of **one** core over the window: CPU ÷ wall. `None` when the
+    /// CPU was not measured or the window did not last.
+    pub fn percent_of_one_core(&self) -> Option<f64> {
+        let wall = self.wall.as_secs_f64();
+        if wall == 0.0 {
+            return None;
+        }
+        Some(self.cpu_total?.as_secs_f64() / wall * 100.0)
     }
 
-    let mut rodadas = 0u64;
-    let mut cpu_rodadas = Duration::ZERO;
-    while inicio_parede.elapsed() < config.duracao {
-        let restante = config.duracao.saturating_sub(inicio_parede.elapsed());
-        thread::sleep(config.intervalo.min(restante));
+    pub fn ms_per_round(&self) -> Option<f64> {
+        if self.rounds == 0 {
+            return None;
+        }
+        Some(self.cpu_rounds?.as_secs_f64() * 1_000.0 / self.rounds as f64)
+    }
+}
 
-        let cpu_antes = tempo_cpu_processo();
-        match sondador.sondar() {
-            Ok(rodada) => observador.atualizar(rodada),
-            Err(e) => writeln!(saida, "falha ao sondar {}: {e}", transcript.display())?,
+fn summary_line(round: u64, observer: &Observer, recalculate: bool) -> String {
+    let t: Tokens = observer.state().tokens();
+    let tokens = format!(
+        "tokens input={} output={} cache_read={} cache_creation={}",
+        t.input, t.output, t.cache_read, t.cache_creation
+    );
+    let unrecognized = observer.state().unrecognized();
+    if !recalculate {
+        return format!(
+            "round {round}: (no recalculation) | {tokens} | unrecognized={unrecognized}"
+        );
+    }
+    let now = now();
+    let c = observer.tree(now).counts();
+    let busy = if observer.busy(now) { "busy" } else { "idle" };
+    format!(
+        "round {round}: agents running={} completed={} interrupted={} unknown={} | session {busy} | {tokens} | unrecognized={unrecognized}",
+        c.running, c.completed, c.interrupted, c.unknown
+    )
+}
+
+/// Observes `transcript` for `config.duration`. Read errors on the initial
+/// load are fatal; round failures are printed and the observation continues.
+pub fn run(transcript: &Path, config: &Config, out: &mut impl Write) -> io::Result<Measurement> {
+    let wall_start = Instant::now();
+    let cpu_start = process_cpu_time();
+
+    let (mut poller, mut observer) = Observer::start(
+        transcript,
+        config.interval,
+        config.staleness,
+        config.log_cap,
+    )?;
+    let cpu_load = difference(process_cpu_time(), cpu_start);
+    if config.per_round {
+        writeln!(out, "{}", summary_line(0, &observer, config.recalculate))?;
+    }
+
+    let mut rounds = 0u64;
+    let mut cpu_rounds = Some(Duration::ZERO);
+    while wall_start.elapsed() < config.duration {
+        let remaining = config.duration.saturating_sub(wall_start.elapsed());
+        thread::sleep(config.interval.min(remaining));
+
+        let cpu_before = process_cpu_time();
+        match poller.poll() {
+            Ok(round) => observer.update(round),
+            Err(e) => writeln!(out, "failed to poll {}: {e}", transcript.display())?,
         }
-        rodadas += 1;
-        for falha in observador.falhas() {
-            writeln!(saida, "falha de leitura: {falha}")?;
+        rounds += 1;
+        for failure in observer.failures() {
+            writeln!(out, "read failure: {failure}")?;
         }
-        if config.por_rodada {
+        if config.per_round {
             writeln!(
-                saida,
+                out,
                 "{}",
-                linha_de_resumo(rodadas, &observador, config.recalcular)
+                summary_line(rounds, &observer, config.recalculate)
             )?;
         }
-        cpu_rodadas += tempo_cpu_processo().saturating_sub(cpu_antes);
+        cpu_rounds = match (cpu_rounds, difference(process_cpu_time(), cpu_before)) {
+            (Some(sum), Some(d)) => Some(sum + d),
+            _ => None,
+        };
     }
 
-    let medicao = Medicao {
-        rodadas,
-        parede: inicio_parede.elapsed(),
-        cpu_total: tempo_cpu_processo().saturating_sub(cpu_inicio),
-        cpu_carga,
-        cpu_rodadas,
+    let measurement = Measurement {
+        rounds,
+        wall: wall_start.elapsed(),
+        cpu_total: difference(process_cpu_time(), cpu_start),
+        cpu_load,
+        cpu_rounds,
     };
+    let percent = measurement
+        .percent_of_one_core()
+        .map_or_else(|| "unavailable".to_owned(), |p| format!("{p:.2}%"));
+    let per_round = measurement
+        .ms_per_round()
+        .map_or_else(|| "unavailable".to_owned(), |m| format!("{m:.3}"));
     writeln!(
-        saida,
-        "medição: parede={:.2}s cpu_total={:.1}ms ({:.2}% de um núcleo) cpu_carga={:.1}ms rodadas={} ms_por_rodada={:.3} recálculo={}",
-        medicao.parede.as_secs_f64(),
-        medicao.cpu_total.as_secs_f64() * 1_000.0,
-        medicao.percentual_de_um_nucleo(),
-        medicao.cpu_carga.as_secs_f64() * 1_000.0,
-        medicao.rodadas,
-        medicao.ms_por_rodada(),
-        if config.recalcular { "sim" } else { "não" },
+        out,
+        "measurement: wall={:.2}s cpu_total={} ({percent} of one core) cpu_load={} rounds={} ms_per_round={per_round} recalculation={}",
+        measurement.wall.as_secs_f64(),
+        in_ms(measurement.cpu_total),
+        in_ms(measurement.cpu_load),
+        measurement.rounds,
+        if config.recalculate { "yes" } else { "no" },
     )?;
-    Ok(medicao)
+    Ok(measurement)
 }

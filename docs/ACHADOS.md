@@ -1,141 +1,141 @@
-# Achados: os bugs que a implementação em Python cometeu
+# Findings: the bugs the Python implementation committed
 
-Cada item abaixo foi um defeito **real**, encontrado em revisão de código ou usando o
-painel de verdade. Todos passaram despercebidos por uma suíte verde — por isso cada um
-vem com o teste que o pega.
+Each item below was a **real** defect, found in code review or by actually using the
+dashboard. All of them went unnoticed by a green test suite — which is why each one comes
+with the test that catches it.
 
-Um port não herda o código, mas herda as armadilhas. Esta é a lista delas.
+A port does not inherit the code, but it inherits the pitfalls. This is the list of them.
 
 ---
 
-## Modelo de dados e leitura
+## Data model and reading
 
-### 1. `finished` ausente tratado como estado indeterminado
-**Sintoma**: `ativos 0 · desconhecidos 2` com dois agentes demonstravelmente rodando.
-**Causa**: a chave só é escrita quando o agente termina. Ver `PLATAFORMA.md`, armadilha nº 1.
-**Teste**: meta sem `finished` com transcript escrito agora ⇒ em execução; com transcript
-parado há mais que o intervalo ⇒ desconhecido.
+### 1. Missing `finished` treated as an indeterminate state
+**Symptom**: `active 0 · unknown 2` with two agents demonstrably running.
+**Cause**: the key is only written when the agent finishes. See `PLATAFORMA.md`, pitfall no. 1.
+**Test**: meta without `finished` with a transcript written just now ⇒ running; with a
+transcript idle for longer than the interval ⇒ unknown.
 
-### 2. Agente retomado preso em "concluído"
-**Sintoma**: agente trabalhando não aparece na árvore.
-**Causa**: o observador parava de reler o `meta.json` depois da primeira conclusão, e o
-estado proibia reabrir um nó terminal. Ao retomar, o Claude Code reescreve o meta **sem**
-a marca de conclusão.
-**Teste**: aplicar meta com `finished: true`, depois meta sem a chave ⇒ nó volta a em
-execução, com `finished_at` limpo.
+### 2. Resumed agent stuck in "done"
+**Symptom**: an agent at work does not appear in the tree.
+**Cause**: the observer stopped re-reading `meta.json` after the first completion, and the
+state forbade reopening a terminal node. On resume, Claude Code rewrites the meta **without**
+the completion mark.
+**Test**: apply meta with `finished: true`, then meta without the key ⇒ node goes back to
+running, with `finished_at` cleared.
 
-### 3. Agente virando dois nós, um deles fantasma permanente
-**Sintoma**: contagem de ativos dobrada; um nó "em execução" que nunca sai.
-**Causa**: um `meta.json` sem `toolUseId` criava nó chaveado pelo próprio id do agente; o
-evento da chamada `Agent` não casava com ele e criava um segundo. O nó extra ficava sem
-identificador de agente, então o sinal de vida nunca o encontrava e ele não tinha caminho
-para sair de "em execução".
-**Teste**: aplicar o meta **antes** do evento de criação ⇒ um nó só; e todo nó precisa ter
-caminho para virar concluído ou desconhecido.
+### 3. One agent becoming two nodes, one of them a permanent ghost
+**Symptom**: active count doubled; a "running" node that never leaves.
+**Cause**: a `meta.json` without `toolUseId` created a node keyed by the agent's own id;
+the `Agent` call event did not match it and created a second one. The extra node had no
+agent identifier, so the liveness signal never found it and it had no path out of
+"running".
+**Test**: apply the meta **before** the creation event ⇒ a single node; and every node must
+have a path to become done or unknown.
 
-### 4. Timestamp sem fuso derrubando a aplicação
-**Sintoma**: `TypeError` ao comparar datas, com a TUI caindo.
-**Causa**: data lida do transcript sem fuso comparada com "agora" com fuso.
-**Teste**: linha com timestamp sem fuso não quebra nenhuma comparação.
+### 4. Timestamp without timezone crashing the application
+**Symptom**: `TypeError` when comparing dates, with the TUI crashing.
+**Cause**: a date read from the transcript without a timezone compared against a
+timezone-aware "now".
+**Test**: a line with a timezone-less timestamp breaks no comparison.
 
-### 5. Silêncio confundido com ociosidade
-**Sintoma**: sessão marcada como ociosa enquanto o modelo pensava.
-**Causa**: regra "N segundos sem evento ⇒ ociosa", com N curto. Ver `PLATAFORMA.md`,
-armadilha nº 3.
-**Teste**: turno aberto, 90 s de silêncio ⇒ continua ocupada; fim de turno ⇒ ociosa.
+### 5. Silence mistaken for idleness
+**Symptom**: session marked idle while the model was thinking.
+**Cause**: rule "N seconds without an event ⇒ idle", with a short N. See `PLATAFORMA.md`,
+pitfall no. 3.
+**Test**: open turn, 90 s of silence ⇒ still busy; end of turn ⇒ idle.
 
-### 6. Prompt do usuário *fechando* o turno
-**Sintoma**: a sessão aparecia ociosa logo depois de você enviar uma mensagem.
-**Causa**: o prompt era tratado como "não é turno do assistente".
-**Teste**: prompt do usuário ⇒ sessão ocupada.
+### 6. User prompt *closing* the turn
+**Symptom**: the session showed up idle right after you sent a message.
+**Cause**: the prompt was treated as "not an assistant turn".
+**Test**: user prompt ⇒ session busy.
 
 ---
 
 ## Log
 
-### 7. Duas fontes, ordem errada
-**Sintoma**: o histórico dos sub-agentes aparecia todo depois do da sessão principal.
-**Causa**: entradas anexadas na ordem de **leitura**, não de carimbo de hora.
-**Teste**: eventos intercalados de dois transcripts ⇒ log em ordem cronológica, com o teto
-de entradas respeitado.
+### 7. Two sources, wrong order
+**Symptom**: the sub-agents' history all appeared after the main session's.
+**Cause**: entries appended in **reading** order, not timestamp order.
+**Test**: interleaved events from two transcripts ⇒ log in chronological order, with the
+entry cap respected.
 
-### 8. Entrada atrasada que nunca aparece na tela
-**Sintoma**: a entrada existe no estado e não é desenhada.
-**Causa**: a assinatura que decide se o painel mudou era `(quantidade, última entrada)`,
-que **não muda** quando o log está cheio e a inserção acontece no meio.
-**Teste**: log cheio, inserção fora de ordem ⇒ painel redesenha.
+### 8. Late entry that never shows on screen
+**Symptom**: the entry exists in the state and is not drawn.
+**Cause**: the signature that decides whether the panel changed was `(count, last entry)`,
+which **does not change** when the log is full and the insertion happens in the middle.
+**Test**: full log, out-of-order insertion ⇒ panel redraws.
 
-### 9. Vazamento de conteúdo
-Nunca aconteceu, mas é a regra que evitou: prompts e resultados de ferramenta entram no
-log como **resumo de uma linha**, com o tamanho omitido indicado. A tela pode acabar numa
-gravação ou num compartilhamento.
+### 9. Content leak
+It never happened, but it is the rule that prevented it: prompts and tool results enter the
+log as a **one-line summary**, with the omitted size indicated. The screen may end up in a
+recording or a screen share.
 
 ---
 
 ## Interface
 
-### 10. Degradação escolhida por estimativa que discorda do desenho
-**Sintoma**: nós ainda em tamanho cheio **e** `+4 ativos não exibidos` ao mesmo tempo.
-**Causa**: a etapa de degradação era escolhida por uma conta de altura; o posicionamento
-depois escondia agentes mesmo assim, e ninguém reconciliava.
-**Correção**: posicione de verdade cada etapa candidata e **conte os ocultos**. Vale a
-etapa que esconde menos; no empate, a menos degradada.
+### 10. Degradation chosen by an estimate that disagrees with the drawing
+**Symptom**: nodes still at full size **and** `+4 active not shown` at the same time.
+**Cause**: the degradation step was chosen by a height calculation; the placement afterwards
+hid agents anyway, and nobody reconciled the two.
+**Fix**: actually place each candidate step and **count the hidden ones**. The step that
+hides the fewest wins; on a tie, the least degraded.
 
-### 11. Esconder componente com espaço livre na tela
-**Sintoma**: `+3 ativos não exibidos` com 4 linhas em branco embaixo.
-**Causa**: o corte derrubava o galho inteiro do irmão seguinte em vez de encaixar os nós
-que ainda cabiam.
-**Teste** (propriedade, vale para qualquer layout): se algum componente está oculto, então
-**não há espaço para mais um** — nunca linhas livres com algo escondido.
+### 11. Hiding a component with free space on screen
+**Symptom**: `+3 active not shown` with 4 blank lines at the bottom.
+**Cause**: the cut dropped the whole branch of the next sibling instead of fitting the nodes
+that still fit.
+**Test** (property, holds for any layout): if any component is hidden, then there is **no
+room for one more** — never free lines with something hidden.
 
-### 12. Largura medida em caracteres, não em células
-**Sintoma**: emoji e CJK estouram a borda da caixa.
-**Causa**: `len()` em vez da largura de célula do terminal.
-**Cuidado de desempenho**: medir célula a célula custa caro (ver `DESEMPENHO.md`). O
-caminho é um atalho para texto ASCII, que é quase tudo.
+### 12. Width measured in characters, not cells
+**Symptom**: emoji and CJK overflow the box border.
+**Cause**: `len()` instead of the terminal cell width.
+**Performance caveat**: measuring cell by cell is expensive (see `DESEMPENHO.md`). The way
+is a shortcut for ASCII text, which is almost everything.
 
-### 13. Conteúdo do cartão cortado quando o título quebra
-**Sintoma**: estado e medidor sumiam dos cartões cujo título ocupava duas linhas.
-**Causa**: altura do bloco calculada sem contar a quebra do título.
-**Teste**: descrição de 60+ caracteres e modelo de nome longo ⇒ todas as informações do
-cartão continuam presentes.
+### 13. Card content cut off when the title wraps
+**Symptom**: state and meter vanished from cards whose title took two lines.
+**Cause**: block height computed without counting the title wrap.
+**Test**: description of 60+ characters and a long model name ⇒ all the card's information
+is still present.
 
-### 14. Temporizador disparando depois do desmonte da tela
-**Sintoma**: falha intermitente em ~12% das execuções; na vida real, exceção ao sair.
-**Causa**: o tique continuava consultando widgets já removidos.
-**Correção**: pare o temporizador no desmonte e saia cedo do tique quando a aplicação
-estiver encerrando. Depois: **0 falhas em 40 execuções**.
+### 14. Timer firing after the screen is torn down
+**Symptom**: intermittent failure in ~12% of runs; in real life, an exception on exit.
+**Cause**: the tick kept querying widgets that had already been removed.
+**Fix**: stop the timer on teardown and return early from the tick when the application is
+shutting down. Afterwards: **0 failures in 40 runs**.
 
-### 15. Cor com vocabulário trocado entre bibliotecas
-**Sintoma**: a aplicação **caía na inicialização** com um valor que a validação tinha
-aceitado.
-**Causa**: no stack Python havia dois vocabulários de cor — o da renderização (`magenta`,
-`bright_black`, `default`) e o do CSS (`ansi_magenta`…) — e a validação usava um enquanto
-o desenho usava o outro.
-**Lição para o port**: se a TUI escolhida tiver mais de uma forma de nomear cor, **valide
-no mesmo vocabulário em que vai desenhar**, e teste com nome em maiúscula (`"Red"`), com
-espaços (`" blue "`) e com hexadecimal curto (`#fff`).
+### 15. Color with vocabulary mixed up between libraries
+**Symptom**: the application **crashed on startup** with a value the validation had
+accepted.
+**Cause**: in the Python stack there were two color vocabularies — the rendering one
+(`magenta`, `bright_black`, `default`) and the CSS one (`ansi_magenta`…) — and the
+validation used one while the drawing used the other.
+**Lesson for the port**: if the chosen TUI has more than one way of naming color,
+**validate in the same vocabulary you will draw in**, and test with an uppercase name
+(`"Red"`), with spaces (`" blue "`), and with short hexadecimal (`#fff`).
 
-### 16. A cor sozinha carregando informação
-Regra que a spec impõe: tudo que a cor comunica precisa existir **também em texto**. A
-única exceção permitida é o último degrau de degradação, em que cada agente vira uma marca
-— e ali a identificação continua disponível no log e as contagens no rodapé.
+### 16. Color alone carrying information
+A rule the spec imposes: everything color conveys must exist **also as text**. The only
+allowed exception is the last degradation step, where each agent becomes a mark — and
+there the identification remains available in the log and the counts in the footer.
 
 ---
 
-## Processo
+## Process
 
-### 17. Verificação de não interferência sobre diretório ao vivo
-Comparar a árvore de `~/.claude` antes e depois **de uma sessão ativa** sempre acusa
-diferença, porque o próprio Claude Code está escrevendo. A verificação tem de rodar sobre
-uma **cópia estática**.
+### 17. Non-interference check on a live directory
+Comparing the `~/.claude` tree before and after **an active session** always reports a
+difference, because Claude Code itself is writing. The check has to run on a **static
+copy**.
 
-### 18. Captura headless não prova aparência em terminal claro
-A exportação de imagem de uma TUI resolve as cores ANSI com a paleta da própria
-biblioteca, não com a do emulador. Herança de tema **só se verifica rodando num terminal
-real** — foi a única tarefa do projeto que ficou em aberto por isso.
+### 18. Headless capture does not prove appearance on a light terminal
+Image export from a TUI resolves ANSI colors with the library's own palette, not the
+emulator's. Theme inheritance can **only be verified by running in a real terminal** — it
+was the only task in the project left open for that reason.
 
-### 19. Sem commit, nada é demonstrável
-Vários testes de regressão não puderam ser provados como "falhavam antes" porque o
-projeto não tinha nenhum commit para comparar. Comece o port com um commit de linha de
-base.
+### 19. Without a commit, nothing is demonstrable
+Several regression tests could not be proven to "fail before" because the project had no
+commit to compare against. Start the port with a baseline commit.

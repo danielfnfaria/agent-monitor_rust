@@ -1,299 +1,1002 @@
-//! Layout puro `f(instantaneo, largura, altura) -> Quadro` (D4, D5).
+//! Pure layout `f(snapshot, width, height) -> Frame` (D4, D5).
 //!
-//! Sem `ratatui::Frame`, sem disco, sem relógio, sem terminal: o instante é
-//! valor injetado (`Instantaneo::agora`). A tradução do quadro para widgets
-//! é de `desenho`.
+//! No `ratatui::Frame`, no disk, no clock, no terminal: the instant is an
+//! injected value (`Snapshot::now`). The translation of the frame into widgets
+//! belongs to `draw`.
 
-use super::quadro::{Bloco, Montador, Quadro, Regiao, Retangulo, abreviar};
-use super::tema::Tema;
-use crate::observador::Observador;
+use super::console::Console;
+use super::cpu_meter::indicator_text;
+use super::divider::{self, LIMITS};
+use super::frame::{
+    Band, Block, Frame, Highlight, LineBuilder, Rectangle, Region, Segment, abbreviate,
+    fixed_width, width,
+};
+use super::graph::{Graph, Stage, sanitize};
+use super::keys::SHORTCUTS;
+use super::theme::{self, Family, Role, Theme};
+use crate::observer::Observer;
+use crate::summary::split_omitted;
 use chrono::{DateTime, Utc};
-use nucleo::{AgentState, Arvore, Contagem, EntradaLog, Origem, Pai, Tokens, VisaoAgente};
+use domain::{AgentView, Counts, LogEntry, LogKind, Origin, SessionColor, Tokens, Tree};
+use ratatui::style::Color;
+use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
 
-/// Piso do log na disputa vertical (spec: "Altura disputada").
-pub const PISO_LOG: u16 = 4;
-const ALTURA_TITULO: u16 = 1;
-const ALTURA_LEGENDA: u16 = 1;
-/// Régua mais a barra de status.
-const ALTURA_RODAPE: u16 = 2;
+/// Floor of the log in the vertical contest (spec: "Altura disputada", contested height).
+pub const LOG_FLOOR: u16 = 4;
+const TITLE_HEIGHT: u16 = 1;
+const LEGEND_HEIGHT: u16 = 1;
+/// Only the status bar: what separates the log from what comes above it is the
+/// dotted ruler of the log itself (18.3).
+const FOOTER_HEIGHT: u16 = 1;
+/// Reading position in the log: the `(moment, seq)` key of the newest entry
+/// that was in view when scrolling was paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogAnchor {
+    pub moment: DateTime<Utc>,
+    pub seq: u64,
+}
 
-/// Flags da visão que o usuário controla.
+/// View state the user controls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Visao {
-    pub rolagem_pausada: bool,
-    pub ajuda: bool,
+pub struct View {
+    pub scroll_paused: bool,
+    /// Only valid with scrolling paused; `None` while paused = the log was empty.
+    pub log_anchor: Option<LogAnchor>,
+    pub help: bool,
 }
 
-/// O que se sabe da sessão principal. Ausente é `None`, nunca um padrão.
+impl View {
+    /// Pauses scrolling at the point `anchor` (the newest entry in view).
+    pub fn pause(self, anchor: Option<LogAnchor>) -> Self {
+        Self {
+            scroll_paused: true,
+            log_anchor: anchor,
+            ..self
+        }
+    }
+
+    /// Resumes automatic scrolling: the log goes back to following the newest entry.
+    pub fn resume(self) -> Self {
+        Self {
+            scroll_paused: false,
+            log_anchor: None,
+            ..self
+        }
+    }
+}
+
+/// What is known about the main session. Missing is `None`, never a default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SessaoPrincipal {
+pub struct MainSession {
     pub id: Option<String>,
-    pub modelo: Option<String>,
-    pub esforco: Option<String>,
+    pub directory: Option<String>,
+    pub git_branch: Option<String>,
+    /// Claude Code version; only shows up when the transcript records it.
+    pub version: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub advisor: Option<String>,
-    pub ocupada: bool,
+    pub busy: bool,
 }
 
-/// Instantâneo imutável que o layout consome.
+/// Immutable snapshot that the layout consumes.
 #[derive(Debug, Clone)]
-pub struct Instantaneo {
-    pub sessao: SessaoPrincipal,
-    pub arvore: Arvore,
-    pub entradas_log: Vec<EntradaLog>,
-    pub contagem: Contagem,
+pub struct Snapshot {
+    pub session: MainSession,
+    pub tree: Tree,
+    pub log_entries: Vec<LogEntry>,
+    pub counts: Counts,
     pub tokens: Tokens,
-    pub avisos: Vec<String>,
-    pub visao: Visao,
-    pub tema: Tema,
-    /// Relógio injetado: o layout nunca olha o do sistema.
-    pub agora: DateTime<Utc>,
-    /// CPU do próprio processo, em % de um núcleo; `None` = indisponível.
+    pub warnings: Vec<String>,
+    /// Configuration warnings (theme, rate): one line in the footer.
+    pub config_warnings: Vec<String>,
+    /// Transcript lines that the translator did not recognize.
+    pub unrecognized: u64,
+    /// Transcript lines that are not valid JSON or came in incomplete.
+    pub malformed: u64,
+    pub view: View,
+    pub theme: Theme,
+    /// Injected clock: the layout never looks at the system's.
+    pub now: DateTime<Utc>,
+    /// Own-process CPU, in % of one core; `None` = unavailable.
     pub cpu: Option<f64>,
+    /// Animation frame: advances on every tick while the session is busy.
+    pub tick: u64,
+    /// Graph height chosen on the divider, as the user asked for it and
+    /// unclamped; `None` = they never touched it, and the automatic vertical contest applies.
+    pub graph_height: Option<u16>,
+    /// **Effective** session color of this frame, already resolved between the two
+    /// sources (transcript and console); `None` = nobody chose one.
+    pub session_color: Option<SessionColor>,
+    /// Command console (`/`): while it is open it takes over the status bar's line.
+    pub console: Console,
 }
 
-impl Instantaneo {
-    /// Monta o instantâneo a partir do observador. Não toca terminal nem disco
-    /// (o observador já leu o que tinha de ler).
-    pub fn do_observador(
-        observador: &Observador,
-        tema: Tema,
-        visao: Visao,
-        agora: DateTime<Utc>,
+impl Snapshot {
+    /// The same snapshot at animation tick `tick`.
+    pub fn with_tick(mut self, tick: u64) -> Self {
+        self.tick = tick;
+        self
+    }
+
+    /// The same snapshot with the graph height chosen on the divider.
+    pub fn with_graph_height(mut self, height: Option<u16>) -> Self {
+        self.graph_height = height;
+        self
+    }
+
+    /// The same snapshot with the session color chosen in the panel's console.
+    ///
+    /// It is the **only** place where the precedence between the two sources lives:
+    /// `Some(color)` replaces the effective color (the console overrides, for the
+    /// current run, what the transcript's `/color` said), and `None` leaves the
+    /// transcript's. `Some(SessionColor::Default)` is **not** the same as `None`: it
+    /// is the choice of going back to the theme's color, while `None` is going back to
+    /// following the transcript.
+    pub fn with_color_override(mut self, color: Option<SessionColor>) -> Self {
+        if color.is_some() {
+            self.session_color = color;
+        }
+        self
+    }
+
+    /// The same snapshot with the state of the command console.
+    pub fn with_console(mut self, console: Console) -> Self {
+        self.console = console;
+        self
+    }
+
+    /// Color of a role in this frame: what the theme says, except for `Role::Border`,
+    /// which the session color overrides (`/color`).
+    pub fn color(&self, role: Role) -> Color {
+        match role {
+            Role::Border => theme::outline_color(&self.theme, self.session_color.as_ref()),
+            other => self.theme.color(other),
+        }
+    }
+
+    /// The same snapshot with the configuration warnings to display.
+    pub fn with_config_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.config_warnings = warnings;
+        self
+    }
+
+    /// Key of the newest log entry: it is where `View::pause` anchors the reading.
+    pub fn current_anchor(&self) -> Option<LogAnchor> {
+        self.log_entries.last().map(|e| LogAnchor {
+            moment: e.timestamp,
+            seq: e.seq,
+        })
+    }
+
+    /// Builds the snapshot from the observer. Does not touch the terminal or disk
+    /// (the observer has already read what it had to read).
+    pub fn from_observer(
+        observer: &Observer,
+        theme: Theme,
+        view: View,
+        now: DateTime<Utc>,
         cpu: Option<f64>,
     ) -> Self {
-        let estado = observador.estado();
-        let arvore = observador.arvore(agora);
+        let state = observer.state();
+        let tree = observer.tree(now);
         Self {
-            sessao: SessaoPrincipal {
-                id: estado.sessao().map(|s| s.as_str().to_owned()),
-                modelo: estado.modelo().map(str::to_owned),
-                esforco: estado.esforco().map(str::to_owned),
-                advisor: estado.advisor().map(str::to_owned),
-                ocupada: observador.ocupada(agora),
+            session: MainSession {
+                id: state.session().map(|s| s.as_str().to_owned()),
+                directory: state.directory().map(str::to_owned),
+                git_branch: state.git_branch().map(str::to_owned),
+                version: state.version().map(str::to_owned),
+                model: state.model().map(str::to_owned),
+                effort: state.effort().map(str::to_owned),
+                advisor: state.advisor().map(str::to_owned),
+                busy: observer.busy(now),
             },
-            contagem: arvore.contagem(),
-            arvore,
-            entradas_log: estado.log().entradas().cloned().collect(),
-            tokens: estado.tokens(),
-            avisos: observador.falhas().to_vec(),
-            visao,
-            tema,
-            agora,
+            counts: tree.counts(),
+            tree,
+            log_entries: state.log().entries().cloned().collect(),
+            tokens: state.tokens(),
+            warnings: observer.failures().to_vec(),
+            config_warnings: Vec::new(),
+            unrecognized: state.unrecognized(),
+            malformed: observer.malformed(),
+            view,
+            theme,
+            now,
             cpu,
+            tick: 0,
+            graph_height: None,
+            session_color: state.session_color().cloned(),
+            console: Console::Closed,
         }
     }
 }
 
-fn texto_estado(estado: AgentState) -> &'static str {
-    match estado {
-        AgentState::EmExecucao => "em execução",
-        AgentState::Concluido => "concluído",
-        AgentState::Interrompido => "interrompido",
-        AgentState::Desconhecido => "desconhecido",
+pub(super) fn or_unknown(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or("unknown")
+}
+
+const MOTION_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const STATIC_GLYPH: char = '○';
+
+/// Motion indication (pure function). With the session busy, it advances with the
+/// tick; idle, it is a single static glyph. The root and the running nodes use
+/// this same function, so they move together.
+pub fn indicator(tick: u64, busy: bool) -> char {
+    if busy {
+        MOTION_FRAMES[(tick % MOTION_FRAMES.len() as u64) as usize]
+    } else {
+        STATIC_GLYPH
     }
 }
 
-fn ou_desconhecido(valor: &Option<String>) -> &str {
-    valor.as_deref().unwrap_or("desconhecido")
+/// Model name for display: `claude-opus-5` becomes `opus-5` and
+/// `claude-sonnet-5-5` becomes `sonnet-5.5`. Only matches `claude-<family>-<N>` or
+/// `claude-<family>-<N>-<M>` with N and M of one or two digits; any other
+/// name (including one with a date at the end, which is not a version) comes back **whole**, so
+/// nothing looks like a known model without being one. The state keeps the full name.
+pub fn abbreviate_model(name: &str) -> String {
+    let Some(rest) = name.strip_prefix("claude-") else {
+        return name.to_owned();
+    };
+    let mut parts = rest.split('-');
+    let family = parts.next().unwrap_or("");
+    let version: Vec<&str> = parts.collect();
+    let number = |p: &str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    if !["opus", "sonnet", "haiku"].contains(&family)
+        || !(1..=2).contains(&version.len())
+        || !version.iter().all(|p| number(p))
+    {
+        return name.to_owned();
+    }
+    format!("{family}-{}", version.join("."))
 }
 
-/// Agentes que entram no grafo, em ordem de árvore, já com a linha de texto.
-/// Aqui se posiciona de verdade: a altura do bloco é `linhas.len()` (D6).
-fn posicionar_grafo(i: &Instantaneo, largura: usize) -> Vec<String> {
-    let s = &i.sessao;
-    let mut raiz = Montador::novo();
-    raiz.fixo("sessão ")
-        .dado(ou_desconhecido(&s.id))
-        .fixo(" | modelo ")
-        .dado(ou_desconhecido(&s.modelo))
-        .fixo(" | esforço ")
-        .dado(ou_desconhecido(&s.esforco))
-        .fixo(" | advisor ")
-        .dado(s.advisor.as_deref().unwrap_or("nenhum"))
-        .fixo(if s.ocupada { " | ocupada" } else { " | ociosa" });
-    let mut linhas = vec![raiz.ate(largura)];
-
-    let passagem = i.arvore.ancestrais_encerrados_no_caminho();
-    let mut visiveis = Vec::new();
-    descer(&i.arvore, &Pai::Sessao, &passagem, &mut visiveis);
-
-    if visiveis.is_empty() {
-        let mut vazio = Montador::novo();
-        vazio.fixo("  (nenhum agente em execução)");
-        linhas.push(vazio.ate(largura));
-    }
-    for a in visiveis {
-        // A descrição é abreviada para o que sobra depois do texto fixo (D7).
-        let mut no = Montador::novo();
-        no.fixo(&"  ".repeat(a.profundidade as usize))
-            .fixo("`- ")
-            .dado(a.tipo.as_deref().unwrap_or("agente"))
-            .fixo(" [")
-            .fixo(texto_estado(a.estado))
-            .fixo("] (")
-            .dado(a.modelo.as_deref().unwrap_or("modelo desconhecido"))
-            .fixo(") ");
-        let desc = abreviar(
-            a.descricao.as_deref().unwrap_or(""),
-            largura.saturating_sub(no.largura()),
-        );
-        no.dado(&desc);
-        linhas.push(no.ate(largura));
-    }
-    linhas
-}
-
-fn descer<'a>(
-    arvore: &'a Arvore,
-    pai: &Pai,
-    passagem: &std::collections::BTreeSet<nucleo::AgentId>,
-    saida: &mut Vec<&'a VisaoAgente>,
-) {
-    for filho in arvore.filhos(pai) {
-        if filho.estado == AgentState::EmExecucao || passagem.contains(&filho.id) {
-            saida.push(filho);
-            descer(arvore, &Pai::Agente(filho.id.clone()), passagem, saida);
-        }
+/// Family name in the legend (text equivalent to the color, finding 16).
+fn family_name(f: Family) -> &'static str {
+    match f {
+        Family::Opus => "opus",
+        Family::Sonnet => "sonnet",
+        Family::Haiku => "haiku",
+        Family::Unknown => "unknown",
     }
 }
 
-fn linhas_legenda(i: &Instantaneo, largura: usize) -> String {
-    let mut modelos: Vec<&str> = i
-        .arvore
-        .agentes()
-        .filter_map(|a| a.modelo.as_deref())
-        .chain(i.sessao.modelo.as_deref())
+/// One entry per **present** family (agents of the tree and the session's
+/// model), in the fixed order opus, sonnet, haiku, unknown.
+fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
+    let mut present: Vec<Family> = i
+        .tree
+        .agents()
+        .map(|a| Family::from_model(a.model.as_deref()))
+        .chain(
+            i.session
+                .model
+                .as_deref()
+                .map(|m| Family::from_model(Some(m))),
+        )
         .collect();
-    modelos.sort_unstable();
-    modelos.dedup();
-    let mut l = Montador::novo();
-    l.fixo("legenda: ");
-    if modelos.is_empty() {
-        l.fixo("nenhum modelo em uso");
+    let order = [Family::Opus, Family::Sonnet, Family::Haiku, Family::Unknown];
+    present.sort_by_key(|f| order.iter().position(|o| o == f));
+    present.dedup();
+    let mut l = LineBuilder::new();
+    if present.is_empty() {
+        l.fixed("no model in use");
     }
-    for (n, m) in modelos.iter().enumerate() {
+    for (n, f) in present.iter().enumerate() {
         if n > 0 {
-            l.fixo(", ");
+            l.fixed("   ");
         }
-        l.dado(m);
+        l.fixed_with("■", Some(Role::Family(*f)))
+            .fixed(" ")
+            .fixed(family_name(*f));
     }
-    l.ate(largura)
+    l.up_to_with_segments(cols)
 }
 
-fn linhas_log(i: &Instantaneo, largura: usize, altura: usize) -> Vec<String> {
-    let inicio = i.entradas_log.len().saturating_sub(altura);
-    i.entradas_log[inicio..]
-        .iter()
-        .map(|e| {
-            let origem = match &e.origem {
-                Origem::Principal => "principal",
-                Origem::Subagente(id) => id.as_str(),
-            };
-            let mut l = Montador::novo();
-            l.fixo(&e.momento.format("%H:%M:%S").to_string())
-                .fixo(" ")
-                .dado(origem)
-                .fixo(" ")
-                .dado(&e.texto);
-            l.ate(largura)
-        })
+/// Title bar: `session <8 characters>  cwd …  branch …  Claude Code <version>`
+/// and, at the end, the observer's CPU indicator (10.2). Missing cwd and branch
+/// show up as unknown; a missing version is omitted.
+///
+/// The `cwd` is the session's identity and is never abbreviated in the middle. When the bar
+/// does not fit, the Claude Code version drops first, then the `branch`; if the `cwd`
+/// still does not fit, it loses its beginning (`…/self/projects/opencow`), preserving the
+/// end, which is the informative part. A field whose value does not fit loses its label
+/// with it (a stray `cwd` label is never left). The `cpu` is the last to drop, after the
+/// version, the `branch`, the `cwd` and the session: the spec (10.2) requires it to be continuous and
+/// it only disappears if not even alone it fits.
+fn title_line(i: &Snapshot, cols: usize) -> String {
+    let s = &i.session;
+    let short_id: String =
+        s.id.as_deref()
+            .map(|id| id.chars().take(8).collect())
+            .unwrap_or_else(|| "unknown".to_owned());
+    let cwd = or_unknown(&s.directory);
+    let version = s.version.as_deref();
+    let branch = or_unknown(&s.git_branch);
+    let cpu = indicator_text(i.cpu);
+    // Text and width together: what is fixed interface text is measured by `fixed_width`
+    // and what came from the session, by `width` (ASCII shortcut).
+    let assemble = |with_version: bool, with_branch: bool, with_cwd: &str| {
+        let mut t = format!("session {short_id}  cwd {with_cwd}");
+        let mut l = fixed_width("session   cwd ") + width(&short_id) + width(with_cwd);
+        if with_branch {
+            t.push_str(&format!("  branch {branch}"));
+            l += fixed_width("  branch ") + width(branch);
+        }
+        if let (true, Some(v)) = (with_version, version) {
+            t.push_str(&format!("  Claude Code {v}"));
+            l += fixed_width("  Claude Code ") + width(v);
+        }
+        t.push_str(&format!("  {cpu}"));
+        l += 2 + fixed_width(&cpu);
+        (t, l)
+    };
+    for (v, r) in [(true, true), (false, true), (false, false)] {
+        let (t, l) = assemble(v, r, cwd);
+        if l <= cols {
+            return t;
+        }
+    }
+    // The cwd loses its beginning until it fits; if not even a useful stretch of it fits (the
+    // ellipsis plus one character), the field drops entirely, label included.
+    let prefix = assemble(false, false, "").1;
+    let spare = cols.saturating_sub(prefix);
+    if spare >= 2 {
+        let (t, l) = assemble(false, false, &cut_from_left(cwd, spare));
+        if l <= cols {
+            return t;
+        }
+    }
+    // Without cwd: the session and the cpu; then only the cpu, the last to drop.
+    let with_session = format!("session {short_id}  {cpu}");
+    if fixed_width(&with_session) <= cols {
+        return with_session;
+    }
+    abbreviate(&cpu, cols)
+}
+
+/// Keeps the end of the text: `…` at the start and the last cells that fit in `max`.
+fn cut_from_left(text: &str, max: usize) -> String {
+    if width(text) <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut end: Vec<&str> = Vec::new();
+    let mut used = 1; // the ellipsis
+    // Per grapheme: cutting per char splits the cluster (ZWJ emoji, skin tone).
+    for c in text.graphemes(true).rev() {
+        let l = fixed_width(c);
+        if used + l > max {
+            break;
+        }
+        used += l;
+        end.push(c);
+    }
+    format!("…{}", end.into_iter().rev().collect::<String>())
+}
+
+/// Builds `m` cut to `cols` **preserving `suffix`** at the end: what gets
+/// cut is the body, never the suffix (it carries the omitted size, finding 9, or
+/// the warning counter). Only when not even the suffix fits is it abbreviated.
+fn up_to_with_suffix(m: LineBuilder, suffix: &str, cols: usize) -> (String, Vec<Segment>) {
+    if suffix.is_empty() {
+        return m.up_to_with_segments(cols);
+    }
+    let reserve = fixed_width(suffix);
+    if reserve >= cols {
+        return (abbreviate(suffix.trim_start(), cols), Vec::new());
+    }
+    let (mut line, segments) = m.up_to_with_segments(cols - reserve);
+    line.push_str(suffix);
+    (line, segments)
+}
+
+/// Maximum width of the actor in the log, tiebreaker identifier included.
+const ACTOR_WIDTH: usize = 24;
+/// How many characters from the end of the `AgentId` form the short identifier.
+const SHORT_ID_LEN: usize = 4;
+/// Actor of the main session's entries.
+const MAIN_ACTOR: &str = "session";
+
+/// Short, stable identifier of the agent: the last characters of the `AgentId`
+/// (it is where generated ids vary; the prefix tends to be fixed). It depends only on the id,
+/// so it does not change between rounds or with discovery order.
+pub fn short_id(id: &str) -> String {
+    let total = id.chars().count();
+    id.chars()
+        .skip(total.saturating_sub(SHORT_ID_LEN))
         .collect()
 }
 
-fn linha_status(i: &Instantaneo, largura: usize) -> String {
-    let t = i.tokens;
-    let mut l = Montador::novo();
-    // Só números e texto fixo: nada aqui vem da sessão como texto.
-    l.fixo(&format!(
-        "em execução: {} | concluídos: {} | sessão: {} | tokens: ent {} sai {} cache {}/{}",
-        i.contagem.em_execucao,
-        i.contagem.concluidos,
-        if i.sessao.ocupada { "ocupada" } else { "ociosa" },
-        t.entrada,
-        t.saida,
-        t.cache_leitura,
-        t.cache_criacao,
-    ));
-    if let Some(cpu) = i.cpu {
-        l.fixo(&format!(" | cpu {cpu:.1}%"));
-    }
-    l.ate(largura)
+/// Name of an agent in the log: the task description; without it, the kind; without a kind,
+/// the short identifier. Never an invented value (18.4).
+fn base_name(a: &AgentView) -> String {
+    [a.description.as_deref(), a.kind.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(|t| sanitize(t).trim().to_owned())
+        .find(|t| !t.is_empty())
+        .unwrap_or_else(|| short_id(a.id.as_str()))
 }
 
-fn bloco(regiao: Regiao, y: u16, largura: u16, altura: u16, mut linhas: Vec<String>) -> Bloco {
-    linhas.truncate(altura as usize);
-    Bloco {
-        regiao,
-        area: Retangulo {
+/// How many times each name appears among the tree's agents (the main
+/// session counts as the owner of `session`). A name that repeats needs the
+/// short identifier so the agents remain distinguishable in the log (6.4).
+struct Names {
+    uses: HashMap<String, usize>,
+}
+
+impl Names {
+    fn da(tree: &Tree) -> Self {
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        uses.insert(MAIN_ACTOR.to_owned(), 1);
+        for a in tree.agents() {
+            *uses.entry(base_name(a)).or_default() += 1;
+        }
+        Self { uses }
+    }
+
+    /// Actor of a subagent. What gets abbreviated, in cells, is the name; the
+    /// tiebreaker identifier is never cut.
+    fn of_agent(&self, a: &AgentView) -> String {
+        let base = base_name(a);
+        if self.uses.get(&base).copied().unwrap_or(0) <= 1 {
+            return abbreviate(&base, ACTOR_WIDTH);
+        }
+        let short = short_id(a.id.as_str());
+        let reserve = fixed_width(&short) + 1;
+        format!(
+            "{}#{short}",
+            abbreviate(&base, ACTOR_WIDTH.saturating_sub(reserve))
+        )
+    }
+}
+
+/// Actor of the entry and the family that gives it color: `session` for the main one
+/// (color of the session's model); for a subagent, the task description (color
+/// of its model). An agent missing from the tree shows up by its short identifier.
+fn actor(i: &Snapshot, names: &Names, origin: &Origin) -> (String, Family) {
+    match origin {
+        Origin::Main => (
+            MAIN_ACTOR.to_owned(),
+            Family::from_model(i.session.model.as_deref()),
+        ),
+        Origin::Subagent(id) => match i.tree.agent(id) {
+            Some(a) => (names.of_agent(a), Family::from_model(a.model.as_deref())),
+            None => (short_id(id.as_str()), Family::Unknown),
+        },
+    }
+}
+
+/// Entries that the log window shows: with scrolling paused, the ones that do not
+/// go past the anchor (the new ones keep accumulating, out of view); otherwise, the end.
+/// Returns the window and how many new entries were left after it.
+pub fn log_window(i: &Snapshot, height: usize) -> (&[LogEntry], usize) {
+    let all = &i.log_entries[..];
+    let end = if i.view.scroll_paused {
+        match i.view.log_anchor {
+            Some(a) => all.partition_point(|e| (e.timestamp, e.seq) <= (a.moment, a.seq)),
+            None => 0,
+        }
+    } else {
+        all.len()
+    };
+    (&all[end.saturating_sub(height)..end], all.len() - end)
+}
+
+/// Log columns: widths of the actor and the tool name, common to all the
+/// visible lines so they stay aligned.
+#[derive(Clone, Copy, Default)]
+struct Columns {
+    actor: usize,
+    tool: usize,
+}
+
+/// Maximum width of the tool name (MCP names are long).
+const TOOL_WIDTH: usize = 20;
+
+/// Separates the tool name from the rest, in tool entries. The name is
+/// the first term of the text and never empty; the other entries have no such field.
+fn tool_and_rest<'a>(e: &LogEntry, body: &'a str) -> (Option<String>, &'a str) {
+    if e.kind != LogKind::Tool {
+        return (None, body);
+    }
+    let (name, rest) = body.split_once(' ').unwrap_or((body, ""));
+    if name.is_empty() {
+        return (None, body);
+    }
+    (Some(abbreviate(name, TOOL_WIDTH)), rest)
+}
+
+/// `time  actor  Tool  rest (+N chars)`, with actor and tool in columns;
+/// the omitted size survives the cut.
+fn log_line(
+    i: &Snapshot,
+    names: &Names,
+    columns: Columns,
+    e: &LogEntry,
+    cols: usize,
+) -> (String, Vec<Segment>) {
+    let (name, family) = actor(i, names, &e.origin);
+    let (body, omitted) = split_omitted(&e.text);
+    let (tool, rest) = tool_and_rest(e, body);
+    let mut l = LineBuilder::new();
+    // Every entry shows time and actor, even repeated: one line per entry.
+    l.fixed_with(&e.timestamp.format("%H:%M:%S").to_string(), Some(Role::Dim))
+        .fixed("  ")
+        .data_with(&name, Some(Role::Family(family)));
+    l.fixed(&" ".repeat(columns.actor.saturating_sub(width(&name)) + 2));
+    if let Some(f) = &tool {
+        l.data_with(f, Some(Role::Arrow));
+        if !rest.is_empty() {
+            l.fixed(&" ".repeat(columns.tool.saturating_sub(width(f)) + 2));
+        }
+    }
+    l.data(rest);
+    let suffix = omitted
+        .map(|n| format!(" (+{n} chars)"))
+        .unwrap_or_default();
+    up_to_with_suffix(l, &suffix, cols)
+}
+
+fn log_lines(i: &Snapshot, cols: usize, height: usize) -> Vec<(String, Vec<Segment>)> {
+    if i.view.help {
+        return help_lines(cols, height);
+    }
+    let names = Names::da(&i.tree);
+    let window = log_window(i, height).0;
+    let mut columns = Columns::default();
+    for e in window {
+        columns.actor = columns.actor.max(width(&actor(i, &names, &e.origin).0));
+        let (body, _) = split_omitted(&e.text);
+        if let (Some(f), _) = tool_and_rest(e, body) {
+            columns.tool = columns.tool.max(width(&f));
+        }
+    }
+    window
+        .iter()
+        .map(|e| log_line(i, &names, columns, e, cols))
+        .collect()
+}
+
+/// Log scrollbar: one cell per visible line, `▓` on the thumb (the reading
+/// window) and `░` on the rest. It only exists when the log has more entries
+/// than lines (otherwise everything fits and it disappears).
+///
+/// The reference is the **whole log**, not the end of the window: the length of the
+/// thumb is the proportion of the log that is in view, and its top is the position of
+/// that window inside the log — 0 at the first entry, bottom of the travel when the
+/// window ends at the last one. Stuck to the end (automatic scrolling) the thumb stays
+/// always against the bottom; with scrolling paused (6.3) it indicates the frozen
+/// reading position, and as the log keeps growing below it the thumb
+/// **rises** as new entries pile up outside the window (the footer
+/// says how many). It does not measure progress of anything.
+fn scrollbar(i: &Snapshot, lines: usize) -> Option<Vec<char>> {
+    let total = i.log_entries.len();
+    if i.view.help || lines == 0 || total <= lines {
+        return None;
+    }
+    // End of the reading window within the whole log: `total` when stuck to the end,
+    // where the anchor pinned the reading with scrolling paused.
+    let end = total - log_window(i, 0).1;
+    let length = (lines * lines / total).clamp(1, lines);
+    let travel = lines - length;
+    // How much of the scrollable part has already passed: the window covers `[end - lines, end)`.
+    let top = travel * end.saturating_sub(lines) / (total - lines);
+    Some(
+        (0..lines)
+            .map(|k| {
+                if (top..top + length).contains(&k) {
+                    '▓'
+                } else {
+                    '░'
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Dotted ruler between the graph and the log (18.3).
+const LOG_RULER: &str = "┈";
+
+/// Number with a thousands separator: `346,395,342`.
+pub fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (k, c) in digits.chars().enumerate() {
+        if k > 0 && (digits.len() - k) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Help (`?`): takes up the log area and lists the shortcuts of `keys::SHORTCUTS`.
+fn help_lines(cols: usize, height: usize) -> Vec<(String, Vec<Segment>)> {
+    let mut lines = vec![("shortcuts (read-only)".to_owned(), Vec::new())];
+    let column = SHORTCUTS.iter().map(|(t, _)| width(t)).max().unwrap_or(0);
+    for (keys, effect) in SHORTCUTS {
+        let padding = " ".repeat(column - width(keys));
+        let mut l = LineBuilder::new();
+        l.fixed(&format!("  {keys}{padding}  {effect}"));
+        lines.push((l.up_to(cols), Vec::new()));
+    }
+    lines.truncate(height);
+    lines
+}
+
+/// `active N · done N · stopped N │ ● busy │ tokens N │ …`.
+/// Only numbers and fixed text: nothing here comes from the session as text.
+fn status_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
+    let t = i.tokens;
+    let total = t
+        .input
+        .saturating_add(t.output)
+        .saturating_add(t.cache_read)
+        .saturating_add(t.cache_creation);
+    let c = i.counts;
+    // Color is a signal: it only paints when there is something to signal. Zero counts use the
+    // neutral text color (red on `stopped 0` would say "something went wrong").
+    let only_if_positive = |n: usize, role: Role| (n > 0).then_some(role);
+    let mut l = LineBuilder::new();
+    l.fixed_with(
+        &format!("active {}", c.running),
+        only_if_positive(c.running, Role::Running),
+    )
+    .fixed(" · ")
+    .fixed_with(
+        &format!("done {}", c.completed),
+        only_if_positive(c.completed, Role::Done),
+    )
+    .fixed(" · ")
+    .fixed_with(
+        &format!("stopped {}", c.interrupted),
+        only_if_positive(c.interrupted, Role::Error),
+    )
+    .fixed(" │ ");
+    if i.session.busy {
+        l.fixed_with("●", Some(Role::Running)).fixed(" busy");
+    } else {
+        l.fixed("○ idle");
+    }
+    if i.view.scroll_paused {
+        let fresh = log_window(i, 0).1;
+        l.fixed(&format!(" │ scroll paused (+{fresh} new)"));
+    }
+    l.fixed(&format!(" │ tokens {}", group_thousands(total)));
+    // Text equivalent of the outline's color: color is never the only carrier of
+    // information (finding 16). The field only shows up when there is a color in
+    // effect, so the common case pays nothing for it, and it is the last piece of the
+    // body: it is the first to give way in the cut, before the bad-line counter, which
+    // survives it. `default` and an unknown name leave the outline in the theme's
+    // color, and saying only the name would lie about what is on the screen.
+    if let Some(color) = &i.session_color {
+        l.fixed(" │ color ").data(color.name());
+        if !theme::paints_outline(color) {
+            l.fixed(" (theme)");
+        }
+    }
+    // The counter of bad lines survives the cut when there is any: it is the body
+    // that shortens (12.2). With zero bad lines it is the first to give way, like
+    // any line ending. The malformed ones only show up when there is any.
+    let mut counter = format!(" │ unrecognized lines {}", i.unrecognized);
+    if i.malformed > 0 {
+        counter.push_str(&format!(" · malformed {}", i.malformed));
+    }
+    if i.unrecognized == 0 && i.malformed == 0 {
+        l.fixed(&counter);
+        return l.up_to_with_segments(cols);
+    }
+    up_to_with_suffix(l, &counter, cols)
+}
+
+/// Cursor at the end of the console's line.
+const CONSOLE_CURSOR: &str = "\u{258c}";
+
+/// Console line: `/`, what was typed and the cursor; with a message, two spaces and it
+/// in `Role::Dim`. It sits on the status bar's line and inherits its band.
+///
+/// The cut gives way from the end, so the message gives way before what the user
+/// typed, which is what they need to see.
+fn console_line(input: &str, message: Option<&str>, cols: usize) -> (String, Vec<Segment>) {
+    let mut l = LineBuilder::new();
+    // The typing is the user's own, not data from the observed session: it is measured
+    // per grapheme without entering the counter of strings on the expensive path.
+    l.fixed("/").fixed(input).fixed(CONSOLE_CURSOR);
+    if let Some(message) = message {
+        l.fixed("  ").fixed_with(message, Some(Role::Dim));
+    }
+    l.up_to_with_segments(cols)
+}
+
+/// Readable read failure, on one line: the first and the counter of the others.
+/// Control characters become spaces and no backtrace: the text is what the `Observer`
+/// built (12.1, 12.3).
+fn failure_line(failures: &[String], cols: usize) -> String {
+    let Some(first) = failures.first() else {
+        return String::new();
+    };
+    let cleaned: String = first
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut l = LineBuilder::new();
+    l.data(&cleaned);
+    let suffix = match failures.len() {
+        1 => String::new(),
+        n => format!(" (+{} failures)", n - 1),
+    };
+    up_to_with_suffix(l, &suffix, cols).0
+}
+
+/// First configuration warning plus the counter of the others (the counter
+/// survives the cut, it is the warning text that shortens).
+fn warning_line(warnings: &[String], cols: usize) -> String {
+    let Some(first) = warnings.first() else {
+        return String::new();
+    };
+    let mut l = LineBuilder::new();
+    l.fixed("warning: ").data(first);
+    let suffix = match warnings.len() {
+        1 => String::new(),
+        n => format!(" (+{} warnings)", n - 1),
+    };
+    up_to_with_suffix(l, &suffix, cols).0
+}
+
+fn block(region: Region, y: u16, width: u16, height: u16, mut lines: Vec<String>) -> Block {
+    lines.truncate(height as usize);
+    Block {
+        region,
+        area: Rectangle {
             x: 0,
             y,
-            largura,
-            altura,
+            width,
+            height,
         },
-        linhas,
+        lines,
     }
 }
 
-/// Layout puro: cinco regiões de cima para baixo, a soma das alturas é `altura`.
+/// Pure layout: five regions from top to bottom, the sum of the heights is `height`.
 ///
-/// Disputa vertical: título, rodapé e legenda primeiro (fixos); depois a árvore
-/// recebe o que o seu posicionamento pede, deixando ao log pelo menos
-/// [`PISO_LOG`] linhas; o log leva o resto.
-pub fn layout(i: &Instantaneo, largura: u16, altura: u16) -> Quadro {
-    let larg = largura as usize;
-    let mut resta = altura;
-    let mut tomar = |quanto: u16| {
-        let t = quanto.min(resta);
-        resta -= t;
+/// Vertical contest: title, footer and legend first (fixed); then the tree
+/// gets what its positioning asks for, leaving the log at least
+/// [`LOG_FLOOR`] lines; the log takes the rest.
+pub fn layout(i: &Snapshot, width: u16, height: u16) -> Frame {
+    layout_with_stage(i, width, height, None)
+}
+
+/// Like [`layout`], but with the degradation stage imposed. It serves the tests,
+/// which compare the chosen stage with the others.
+pub fn layout_with_stage(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> Frame {
+    if !outline_fits(width, height) {
+        return inner_layout(i, width, height, stage);
+    }
+    // The outline takes two columns and two lines, plus one column of breathing room on
+    // each side between it and the content (four columns in all): the whole layout, the degradation
+    // positioner included, runs in the inner space that is left, so each candidate
+    // stage is positioned already without them (no estimates). Then the whole frame
+    // steps back one cell inside the outline.
+    let mut q = inner_layout(i, width - 4, height - 2, stage);
+    q.shift(2, 1);
+    q.width = width;
+    q.height = height;
+    q.outline = Some(Rectangle {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    });
+    let border = |x, y, l| Highlight {
+        x,
+        y,
+        width: l,
+        role: Role::Border,
+        color: i.color(Role::Border),
+        bold: false,
+    };
+    q.highlights.push(border(0, 0, width));
+    q.highlights.push(border(0, height - 1, width));
+    for y in 1..height - 1 {
+        q.highlights.push(border(0, y, 1));
+        q.highlights.push(border(width - 1, y, 1));
+    }
+    q
+}
+
+/// Minimum height and width for the outer outline. It only shows up when the
+/// interior still holds the five regions (title, legend, at least one tree line,
+/// log at the floor and status): below that it is the first to give way, and the
+/// small terminal keeps the lines and columns for what carries information. This way,
+/// as the height falls, a region is only ever lost, never gained back.
+pub const MIN_OUTLINE_HEIGHT: u16 =
+    2 + TITLE_HEIGHT + LEGEND_HEIGHT + 1 + LOG_FLOOR + FOOTER_HEIGHT;
+pub const MIN_OUTLINE_WIDTH: u16 = 14;
+
+fn outline_fits(width: u16, height: u16) -> bool {
+    width >= MIN_OUTLINE_WIDTH && height >= MIN_OUTLINE_HEIGHT
+}
+
+fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> Frame {
+    let cols = width as usize;
+    let has_warning = !i.config_warnings.is_empty();
+    let has_failure = !i.warnings.is_empty();
+    // Configuration warnings, read failure and the status bar.
+    let full_footer = FOOTER_HEIGHT + u16::from(has_warning) + u16::from(has_failure);
+
+    let tree = Graph::new(i);
+    // Height requested by the real positioning, with all agents displayed.
+    let needed = tree.requested_height(width);
+
+    // Vertical contest (11.1), from highest priority to lowest. The tree
+    // is never hidden by height: it takes one line before anything else. Then the
+    // status bar (it is where errors show up), the title and the rest of the
+    // footer; the log up to the floor of four lines; the legend; and finally whatever the
+    // tree still asks for beyond the first line. The order of reduction, with the
+    // screen shrinking, is the inverse: legend, log (below the floor only if the
+    // tree still needs it), title and footer.
+    let mut remaining = height;
+    let mut claim = |amount: u16| {
+        let t = amount.min(remaining);
+        remaining -= t;
         t
     };
-    let h_titulo = tomar(ALTURA_TITULO);
-    let h_rodape = tomar(ALTURA_RODAPE);
-    let h_legenda = tomar(ALTURA_LEGENDA);
+    let graph_min_h = claim(1);
+    let status_h = claim(1);
+    let title_h = claim(TITLE_HEIGHT);
+    let footer_h = status_h + claim(full_footer - 1);
+    let log_floor_h = claim(LOG_FLOOR);
+    let legend_h = claim(LEGEND_HEIGHT);
+    let graph_h = graph_min_h + claim(needed.saturating_sub(graph_min_h));
+    let log_h = log_floor_h + remaining;
+    // Divider (D-b, D-c): with a chosen height, it overrides the automatic
+    // contest in the space the two regions share, clamped to the minimums of the
+    // moment. With space smaller than the sum of the minimums the divider
+    // steps aside and the usual degradation rules apply — it does not create a new
+    // small-screen case. The choice is not rewritten here: shrinking the
+    // window and going back gives the adjustment back.
+    let available = graph_h + log_h;
+    let (graph_h, log_h) = match i.graph_height {
+        Some(requested) if available >= LIMITS.min_graph + LIMITS.min_log => {
+            let a = divider::heights(available, requested, LIMITS);
+            (a.graph, a.log)
+        }
+        _ => (graph_h, log_h),
+    };
+    let graph_screen_y = title_h + legend_h;
+    // The degradation stage comes out of positioning in the space that is left (D6).
+    let composition = tree.compose(width, graph_h, graph_screen_y, stage);
 
-    let grafo = posicionar_grafo(i, larg);
-    let necessaria = u16::try_from(grafo.len()).unwrap_or(u16::MAX);
-    // A árvore nunca é recolhida por falta de altura: ao menos uma linha.
-    let h_grafo = necessaria.min(resta.saturating_sub(PISO_LOG).max(resta.min(1)));
-    let h_log = resta - h_grafo;
+    let title = title_line(i, cols);
 
-    let mut t = Montador::novo();
-    t.fixo("opencow | sessão ").dado(ou_desconhecido(&i.sessao.id));
-    let titulo = t.ate(larg);
-    let regua = "─".repeat(larg);
+    let legend_y = title_h;
+    let graph_y = legend_y + legend_h;
+    let log_y = graph_y + graph_h;
+    let footer_y = log_y + log_h;
 
-    let y_legenda = h_titulo;
-    let y_grafo = y_legenda + h_legenda;
-    let y_log = y_grafo + h_grafo;
-    let y_rodape = y_log + h_log;
-    let blocos = vec![
-        bloco(Regiao::Titulo, 0, largura, h_titulo, vec![titulo]),
-        bloco(
-            Regiao::Legenda,
-            y_legenda,
-            largura,
-            h_legenda,
-            vec![linhas_legenda(i, larg)],
-        ),
-        bloco(Regiao::Grafo, y_grafo, largura, h_grafo, grafo),
-        bloco(
-            Regiao::Log,
-            y_log,
-            largura,
-            h_log,
-            linhas_log(i, larg, h_log as usize),
-        ),
-        bloco(
-            Regiao::Rodape,
-            y_rodape,
-            largura,
-            h_rodape,
-            vec![regua, linha_status(i, larg)],
-        ),
+    let mut highlights: Vec<Highlight> = Vec::new();
+    let mut paint = |y: u16, segments: &[Segment]| {
+        for t in segments {
+            highlights.push(Highlight {
+                x: t.x as u16,
+                y,
+                width: t.width as u16,
+                role: t.role,
+                color: i.color(t.role),
+                bold: false,
+            });
+        }
+    };
+    let (legend, segments) = legend_line(i, cols);
+    paint(legend_y, &segments);
+    // The log: dotted ruler at the top, only when there is a line left beyond the floor (the
+    // log's floor is for entries, never yielded to the ruler), and on the right the
+    // scrollbar, which takes a column from the text instead of invading it.
+    let log_ruler = log_h > LOG_FLOOR;
+    let text_lines = (log_h as usize).saturating_sub(usize::from(log_ruler));
+    let bar = scrollbar(i, text_lines).filter(|_| cols >= 4);
+    let text_cols = cols - usize::from(bar.is_some());
+    let mut log_block_lines = Vec::new();
+    let border = |x: usize, width: usize| Segment {
+        x,
+        width,
+        role: Role::Border,
+    };
+    let mut current_y = log_y;
+    if log_ruler {
+        log_block_lines.push(LOG_RULER.repeat(cols));
+        paint(current_y, &[border(0, cols)]);
+        current_y += 1;
+    }
+    let mut entries = log_lines(i, text_cols, text_lines);
+    if bar.is_some() {
+        entries.resize(text_lines, (String::new(), Vec::new()));
+    }
+    for (k, (line, segments)) in entries.into_iter().enumerate() {
+        paint(current_y + k as u16, &segments);
+        match &bar {
+            Some(b) => {
+                let missing = text_cols.saturating_sub(fixed_width(&line));
+                log_block_lines.push(format!("{line}{}{}", " ".repeat(missing), b[k]));
+                paint(current_y + k as u16, &[border(text_cols, 1)]);
+            }
+            None => log_block_lines.push(line),
+        }
+    }
+    // With the console open, its line **replaces** the status bar's: no new line is
+    // created, so the vertical contest and the degradation stay as they are (the console is
+    // modal and passing). The configuration-warning and failure lines, above, stay as they are.
+    let (status, segments) = match &i.console {
+        Console::Open { input, message } => console_line(input, message.as_deref(), cols),
+        Console::Closed => status_line(i, cols),
+    };
+    let mut footer_lines = Vec::new();
+    if has_warning {
+        footer_lines.push(warning_line(&i.config_warnings, cols));
+    }
+    if has_failure {
+        footer_lines.push(failure_line(&i.warnings, cols));
+    }
+    footer_lines.push(status);
+    // With the footer squeezed, the warnings go first, from top to bottom: the status bar, the last line, is the one that stays.
+    let discarded = footer_lines.len().saturating_sub(footer_h as usize);
+    footer_lines.drain(..discarded);
+    if footer_h > 0 {
+        paint(footer_y + footer_h - 1, &segments);
+    }
+    let blocks = vec![
+        block(Region::Title, 0, width, title_h, vec![title]),
+        block(Region::Legend, legend_y, width, legend_h, vec![legend]),
+        block(Region::Graph, graph_y, width, graph_h, composition.lines),
+        block(Region::Log, log_y, width, log_h, log_block_lines),
+        block(Region::Footer, footer_y, width, footer_h, footer_lines),
     ];
-    Quadro {
-        largura,
-        altura,
-        blocos,
+    // A highlight on a line that the block did not hold (short height) does not exist.
+    let present: std::collections::HashSet<u16> = blocks
+        .iter()
+        .flat_map(|b| (0..b.lines.len() as u16).map(move |k| b.area.y + k))
+        .collect();
+    highlights.retain(|d| present.contains(&d.y));
+    // Bars: the title line and the status line (the last of the footer).
+    let mut bands = Vec::new();
+    if title_h > 0 {
+        bands.push(Band {
+            area: Rectangle {
+                x: 0,
+                y: 0,
+                width,
+                height: 1,
+            },
+            background: i.theme.bar_background,
+            foreground: i.theme.bar_text,
+        });
+    }
+    if footer_h > 0 {
+        bands.push(Band {
+            area: Rectangle {
+                x: 0,
+                y: footer_y + footer_h - 1,
+                width,
+                height: 1,
+            },
+            background: i.theme.bar_background,
+            foreground: i.theme.bar_text,
+        });
+    }
+    Frame {
+        width,
+        height,
+        blocks,
+        bands,
+        graph: composition.info,
+        highlights,
+        outline: None,
+        text: i.theme.text,
+        background: i.theme.background,
     }
 }
