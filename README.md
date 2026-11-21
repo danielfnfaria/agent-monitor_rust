@@ -1,11 +1,8 @@
 # agent-monitor (Rust)
 
-A Rust port of **opencow**: a terminal panel that watches a Claude Code session live — the
-main session, the tree of running agents, an event log, and a status bar. **Read-only**: it
-reads the transcripts under `~/.claude/projects/` and never writes anything there.
-
-The port exists for one reason: the Python original spends about 11% of a core, and roughly
-10 of those points are rendering. See `docs/DESEMPENHO.md`.
+A terminal panel that watches a Claude Code session live — the main session, the tree of
+running agents, an event log, and a status bar. **Read-only**: it reads the transcripts
+under `~/.claude/projects/` and never writes anything there.
 
 ## Build and run
 
@@ -59,7 +56,6 @@ Measured as process CPU over wall time, as a percentage of one core, via
 | Idle session, no live agent | 0.08% | 2 |
 | Idle session, agents working | 0.20% | 48 |
 | Busy session | 0.20% | 48 |
-| *Python original, total* | *~11%* | — |
 
 Idle costs almost nothing because the panel does not redraw when nothing changed and
 nothing is animating. The middle row is the point: when agents are working the session
@@ -85,7 +81,7 @@ that the expensive way.
 
 ## Rules that do not bend
 
-They come from the specs and hold in any language:
+They come from the specs:
 
 - **Read-only.** Never create, change, or delete anything under `~/.claude`. There is a
   test that runs the whole TUI loop over a static copy and compares tree, sizes and mtimes.
