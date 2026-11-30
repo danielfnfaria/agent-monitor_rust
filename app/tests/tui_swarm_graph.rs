@@ -7,14 +7,14 @@ mod common;
 
 use app::tui::console::Console;
 use app::tui::draw::draw;
-use app::tui::frame::{Frame, Region, width_by_grapheme};
-use app::tui::graph::{FrameNode, Stage};
+use app::tui::frame::{Frame, Region, graphemes_with_width, width_by_grapheme};
+use app::tui::graph::{FrameNode, Shape, Stage};
 use app::tui::layout::{MainSession, Snapshot, View, layout, layout_with_stage};
 use app::tui::swarm_art::{
-    CROWN_BRIGHT, QUEEN_PALETTE, SLEEP_MUTED, STOPPED_COLOR, WORKING_GREEN,
-    effective_worker_palette, is_swarm_session, worker_palette,
+    CROWN_BRIGHT, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT, SPRITE_WIDTH, STOPPED_COLOR,
+    WORKING_GREEN, effective_worker_palette, is_swarm_session, worker_palette,
 };
-use app::tui::theme::Theme;
+use app::tui::theme::{Role, Theme};
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AgentId, AgentMeta, AgentNode, LogEntry, LogKind, Origin, SessionPlatform, Tokens, Tree,
@@ -180,15 +180,31 @@ fn drawn_buffer(frame: &Frame) -> Buffer {
     terminal.backend().buffer().clone()
 }
 
+fn slice_cells(line: &str, start_col: usize, width: usize) -> String {
+    let mut out = String::new();
+    let mut x = 0;
+    for (g, w) in graphemes_with_width(line) {
+        if x >= start_col + width {
+            break;
+        }
+        if x >= start_col {
+            out.push_str(g);
+        }
+        x += w;
+    }
+    out
+}
+
 fn node_text(frame: &Frame, node: &FrameNode) -> Vec<String> {
     let block = frame.block(Region::Graph).expect("graph");
     (0..node.area.height)
         .map(|r| {
             let line = &block.lines[(node.area.y - block.area.y + r) as usize];
-            line.chars()
-                .skip((node.area.x - block.area.x) as usize)
-                .take(node.area.width as usize)
-                .collect()
+            slice_cells(
+                line,
+                (node.area.x - block.area.x) as usize,
+                node.area.width as usize,
+            )
         })
         .collect()
 }
@@ -199,10 +215,7 @@ fn root_text(frame: &Frame) -> Vec<String> {
     (0..root.height)
         .map(|r| {
             let line = &block.lines[(root.y - block.area.y + r) as usize];
-            line.chars()
-                .skip((root.x - block.area.x) as usize)
-                .take(root.width as usize)
-                .collect()
+            slice_cells(line, (root.x - block.area.x) as usize, root.width as usize)
         })
         .collect()
 }
@@ -364,12 +377,28 @@ fn coordinator_queen_bee_renders_crown_half_blocks_and_session_info() {
 }
 
 #[test]
-fn worker_bees_display_all_four_lifecycle_states_and_per_worker_colors() {
+fn alive_worker_bees_display_lifecycle_states_and_per_worker_colors_while_killed_are_excluded() {
     let snap = sample_swarm_snapshot();
     let frame = layout(&snap, 140, 50);
     assert_frame_geometry(&frame);
     assert_eq!(frame.graph.stage, Stage::Full);
-    assert_eq!(frame.graph.nodes.len(), 5, "all 5 swarm workers rendered");
+    // `w-monitor` is Interrupted (killed) with no alive descendants, so it is excluded from the live tree.
+    assert_eq!(
+        frame.graph.nodes.len(),
+        4,
+        "only the 4 alive swarm workers render in the live tree"
+    );
+    assert!(
+        frame
+            .graph
+            .nodes
+            .iter()
+            .all(|n| n.id.as_str() != "w-monitor"),
+        "killed worker w-monitor must not appear in live tree nodes"
+    );
+    let graph_text = frame.text(Region::Graph);
+    assert!(!graph_text.contains("× stopped"), "{graph_text}");
+    assert!(!graph_text.contains("monitor"), "{graph_text}");
 
     let buf = drawn_buffer(&frame);
     let by_id = |id: &str| {
@@ -408,19 +437,7 @@ fn worker_bees_display_all_four_lifecycle_states_and_per_worker_colors() {
         worker_palette("cli-dev").accent
     );
 
-    // 3. Stopped worker (`monitor`, Interrupted): dimmed/desaturated border + `× stopped`.
-    let stopped = by_id("w-monitor");
-    let stopped_txt = node_text(&frame, stopped).join("\n");
-    assert!(stopped_txt.contains("monitor"), "{stopped_txt}");
-    assert!(stopped_txt.contains("× stopped"), "{stopped_txt}");
-    let stopped_border = buf[(stopped.area.x, stopped.area.y)].fg;
-    assert_eq!(
-        stopped_border,
-        effective_worker_palette("monitor", domain::AgentState::Interrupted).accent
-    );
-    assert_ne!(stopped_border, worker_palette("monitor").accent);
-
-    // 4. Unknown worker (`scout`): muted bee + `? unknown`.
+    // 3. Unknown worker (`scout`): muted bee + `? unknown`.
     let unknown = by_id("w-unknown");
     let unknown_txt = node_text(&frame, unknown).join("\n");
     assert!(unknown_txt.contains("scout"), "{unknown_txt}");
@@ -430,12 +447,14 @@ fn worker_bees_display_all_four_lifecycle_states_and_per_worker_colors() {
         effective_worker_palette("scout", domain::AgentState::Unknown).accent
     );
 
-    // Legend reflects swarm coordinator + working/waiting/stopped counts.
+    // Legend & footer still count killed/stopped workers even when excluded from the live tree.
     let legend = frame.text(Region::Legend);
     assert!(legend.contains("♛ coordinator"), "{legend}");
     assert!(legend.contains("● 2 working"), "{legend}");
     assert!(legend.contains("○ 1 waiting"), "{legend}");
     assert!(legend.contains("× 1 stopped"), "{legend}");
+    let footer = frame.text(Region::Footer);
+    assert!(footer.contains("stopped 1"), "{footer}");
 
     // Log actors use coordinator gold and worker accent color.
     let log_text = frame.text(Region::Log);
@@ -459,7 +478,7 @@ fn worker_bees_display_all_four_lifecycle_states_and_per_worker_colors() {
     assert!(saw_coord_gold, "coordinator log actor should be gold");
     assert!(saw_worker_accent, "worker log actor should match bee color");
 
-    // Verify status colors exist in graph highlights.
+    // Verify working/waiting status colors exist in graph highlights, and stopped color is in legend.
     assert!(
         frame
             .graph
@@ -474,13 +493,7 @@ fn worker_bees_display_all_four_lifecycle_states_and_per_worker_colors() {
             .iter()
             .any(|h| h.color == SLEEP_MUTED)
     );
-    assert!(
-        frame
-            .graph
-            .highlights
-            .iter()
-            .any(|h| h.color == STOPPED_COLOR)
-    );
+    assert!(frame.highlights.iter().any(|h| h.color == STOPPED_COLOR));
 }
 
 #[test]
@@ -606,14 +619,16 @@ fn hierarchical_swarm_tree_renders_depth_2_helpers_and_connectors() {
 fn swarm_degrades_gracefully_across_tight_heights_and_narrow_widths() {
     let snap = sample_swarm_snapshot();
 
-    // Tall & wide -> Stage::Full (5-line bee cards).
+    // Tall & wide -> Stage::Full (compact 4-line bee cards with 5x2 sprites).
+    assert_eq!((SPRITE_WIDTH, SPRITE_HEIGHT), (5, 2));
     let full = layout(&snap, 140, 45);
     assert_eq!(full.graph.stage, Stage::Full);
-    assert_eq!(full.graph.node_height, 5);
+    assert_eq!(full.graph.node_height, 4);
     assert_eq!(full.graph.hidden, 0);
 
-    // Medium height (5 workers * 5 = 25 lines won't fit, but 5 * 3 = 15 lines DOES fit in Stage::NoName!).
-    let compact = layout(&snap, 120, 26);
+    // Medium height (4 alive workers * 4 = 16 lines won't fit in 13 graph lines,
+    // while 4 * 3 = 12 lines DOES fit in Stage::NoName!).
+    let compact = layout(&snap, 120, 22);
     assert_frame_geometry(&compact);
     assert_eq!(compact.graph.stage, Stage::NoName);
     assert_eq!(compact.graph.node_height, 3);
@@ -701,7 +716,6 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     use app::discovery::{SourceChoice, antigravity_transcript_path};
     use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL, now};
     use common::{TempDir, copy_dir, fixture, mtime_ago};
-    use domain::AgentState;
     use std::collections::HashSet;
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -754,12 +768,40 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     let frame = layout(&snap, 160, 50);
     assert_frame_geometry(&frame);
     assert_eq!(frame.graph.stage, Stage::Full);
-    assert_eq!(frame.graph.nodes.len(), 5);
+    // `code-scout` (Interrupted, no children) is excluded from the live tree; 4 alive nodes remain.
+    assert_eq!(frame.graph.nodes.len(), 4);
+    assert!(
+        frame
+            .graph
+            .nodes
+            .iter()
+            .all(|n| n.id.as_str() != SWARM_IDS[1]),
+        "killed worker code-scout must not be rendered in live tree"
+    );
 
     let buf = drawn_buffer(&frame);
+    let graph_block = frame.block(Region::Graph).expect("graph");
+    let graph_text = frame.text(Region::Graph);
+    assert!(graph_text.contains("main session"), "{graph_text}");
+    assert!(!graph_text.contains("code-scout"), "{graph_text}");
+    assert!(!graph_text.contains("× stopped"), "{graph_text}");
 
-    // Queen Bee (`coordinator ♛`) rendered at root with gold border, crown color, and pixel art.
+    // Queen Bee (`coordinator ♛`) rendered at Right root with gold border, crown color, and pixel art,
+    // separated from the Left `main session` card by a straight vertical divider `│`.
     let root_area = frame.graph.root.expect("coordinator root");
+    assert!(
+        root_area.x > graph_block.area.x + 20,
+        "coordinator root must sit in right pane after session card + divider: {root_area:?}"
+    );
+    let div_x = graph_block.area.x + 25; // natural_left_width(24) + 1 padding cell
+    for r in 0..graph_block.area.height {
+        assert_eq!(buf[(div_x, graph_block.area.y + r)].symbol(), "│");
+    }
+    assert_eq!(
+        buf[(graph_block.area.x, graph_block.area.y)].fg,
+        Theme::default().color(Role::Session)
+    );
+
     let root_joined = root_text(&frame).join("\n");
     assert!(root_joined.contains("coordinator ♛"), "{root_joined}");
     assert!(
@@ -798,17 +840,7 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
             .expect(id)
     };
 
-    // Workers: `code-scout` (stopped), `monitor` (waiting), `discovery-dev` (working), `helper-auditor` (working).
-    let scout = node_by_id(SWARM_IDS[1]);
-    let scout_txt = node_text(&frame, scout).join("\n");
-    assert!(scout_txt.contains("code-scout"), "{scout_txt}");
-    assert!(scout_txt.contains("× stopped"), "{scout_txt}");
-    let scout_fg = buf[(scout.area.x, scout.area.y)].fg;
-    assert_eq!(
-        scout_fg,
-        effective_worker_palette("code-scout", AgentState::Interrupted).accent
-    );
-
+    // Alive workers: `monitor` (waiting), `discovery-dev` (working), `helper-auditor` (working).
     let monitor = node_by_id(SWARM_IDS[2]);
     let monitor_lines = node_text(&frame, monitor);
     let monitor_txt = monitor_lines.join("\n");
@@ -848,7 +880,6 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     // Distinct colors across worker cards and coordinator in the rendered buffer.
     let distinct_colors: HashSet<Color> = [
         buf[(root_area.x, root_area.y)].fg,
-        scout_fg,
         monitor_fg,
         dev_fg,
         helper_fg,
@@ -865,4 +896,364 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     assert!(legend.contains("● 2 working"), "{legend}");
     assert!(legend.contains("○ 1 waiting"), "{legend}");
     assert!(legend.contains("× 1 stopped"), "{legend}");
+    let footer = frame.text(Region::Footer);
+    assert!(footer.contains("stopped 1"), "{footer}");
+}
+
+#[test]
+fn dual_view_renders_compact_session_card_left_and_swarm_right_when_no_regular_subagents() {
+    let snap = sample_swarm_snapshot();
+    let frame = layout(&snap, 120, 45);
+    assert_frame_geometry(&frame);
+
+    let graph_block = frame.block(Region::Graph).expect("graph");
+    let buf = drawn_buffer(&frame);
+    let coord_root = frame.graph.root.expect("coordinator root");
+
+    // Find the vertical divider column between Left and Right panes.
+    let div_col = (graph_block.area.x..coord_root.x)
+        .find(|&x| {
+            (0..graph_block.area.height).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│")
+        })
+        .expect("straight vertical divider between Left and Right panes");
+
+    // Left pane is compact (<= 28 cols + 1 padding), uses Session magenta border,
+    // and omits `(no agents running)` since Swarm is running on the right.
+    let left_pane_width = div_col - graph_block.area.x - 1;
+    assert!(
+        (22..=28).contains(&left_pane_width),
+        "compact left pane width should be 22..=28, got {left_pane_width}"
+    );
+    assert_eq!(
+        buf[(graph_block.area.x, graph_block.area.y)].fg,
+        Theme::default().color(Role::Session)
+    );
+    assert_eq!(
+        buf[(div_col, graph_block.area.y)].fg,
+        Theme::default().color(Role::Dim)
+    );
+
+    let left_text: String = (0..4)
+        .map(|r| slice_cells(&graph_block.lines[r], 0, left_pane_width as usize))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(left_text.contains("main session"), "{left_text}");
+    assert!(left_text.contains("gem-4-neon"), "{left_text}");
+    assert!(left_text.contains("▮▮▮▯▯ high"), "{left_text}");
+    assert!(!left_text.contains("no agents running"), "{left_text}");
+
+    // Right pane starts after divider + 1 padding cell, giving coordinator + workers full room.
+    assert_eq!(coord_root.x, div_col + 2);
+    for node in &frame.graph.nodes {
+        assert!(node.area.x > coord_root.x + coord_root.width);
+    }
+    for p in &frame.graph.pixel_cells {
+        assert!(p.x > div_col);
+    }
+}
+
+#[test]
+fn dual_view_renders_regular_non_swarm_subagents_on_left_and_swarm_on_right() {
+    let snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        Some("gemini-4-pro"),
+        &[
+            NodeSpec {
+                id: "reg-1",
+                parent: None,
+                kind: Some("Explore"),
+                description: Some("scan codebase"),
+                model: Some("gemini-4-flash"),
+                state: WorkerState::Working,
+            },
+            NodeSpec {
+                id: "reg-2",
+                parent: Some("reg-1"),
+                kind: Some("Plan"),
+                description: Some("draft design"),
+                model: Some("gemini-4-pro"),
+                state: WorkerState::Working,
+            },
+            NodeSpec {
+                id: "sw-1",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("swarm-worker"),
+                model: Some("gemini-4-neon-high"),
+                state: WorkerState::Working,
+            },
+        ],
+        Vec::new(),
+    );
+
+    let frame = layout(&snap, 180, 40);
+    assert_frame_geometry(&frame);
+    assert_eq!(frame.graph.nodes.len(), 3);
+
+    let graph_block = frame.block(Region::Graph).expect("graph");
+    let buf = drawn_buffer(&frame);
+    let coord_root = frame.graph.root.expect("coordinator root");
+
+    let div_col = (graph_block.area.x..coord_root.x)
+        .find(|&x| {
+            (0..graph_block.area.height).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│")
+        })
+        .expect("vertical divider between Left and Right panes");
+
+    // Proportional allocation (~40% left of inner width 176).
+    let left_pane_width = div_col - graph_block.area.x - 1;
+    assert!(
+        left_pane_width >= 60,
+        "proportional left pane should expand for regular subagent tree, got {left_pane_width}"
+    );
+
+    let by_id = |id: &str| {
+        frame
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id.as_str() == id)
+            .expect(id)
+    };
+    let reg1 = by_id("reg-1");
+    let reg2 = by_id("reg-2");
+    let sw1 = by_id("sw-1");
+
+    // Regular non-swarm subagents stay strictly left of the divider; swarm worker stays right.
+    assert!(reg1.area.x + reg1.area.width <= div_col);
+    assert!(reg2.area.x + reg2.area.width <= div_col);
+    assert_eq!(reg1.column, 1);
+    assert_eq!(reg2.column, 2);
+    assert!(sw1.area.x > coord_root.x);
+    assert_eq!(sw1.column, 1);
+
+    // Arrows point cleanly at every node in both panes.
+    for node in [reg1, reg2, sw1] {
+        let (ax, ay) = node.arrow;
+        assert_eq!(ax, node.area.x - 1);
+        assert_eq!(buf[(ax, ay)].symbol(), "▶");
+    }
+
+    // Left text has regular subagent descriptions; Right text has swarm bee card.
+    assert!(node_text(&frame, reg1).join("\n").contains("scan codebase"));
+    assert!(node_text(&frame, reg2).join("\n").contains("draft design"));
+    let sw1_txt = node_text(&frame, sw1).join("\n");
+    assert!(sw1_txt.contains("swarm-worker"), "{sw1_txt}");
+    assert!(sw1_txt.contains("● working"), "{sw1_txt}");
+    assert_eq!(
+        buf[(sw1.area.x, sw1.area.y)].fg,
+        worker_palette("swarm-worker").accent
+    );
+}
+
+#[test]
+fn killed_swarm_worker_excluded_unless_passthrough_for_alive_child() {
+    let snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        None,
+        &[
+            NodeSpec {
+                id: "w-dead-leaf",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("dead-leaf"),
+                model: Some("gemini-4-neon-high"),
+                state: WorkerState::Stopped,
+            },
+            NodeSpec {
+                id: "w-dead-parent",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("dead-lead"),
+                model: Some("gemini-4-neon-high"),
+                state: WorkerState::Stopped,
+            },
+            NodeSpec {
+                id: "w-alive-child",
+                parent: Some("w-dead-parent"),
+                kind: Some("swarm"),
+                description: Some("alive-helper"),
+                model: Some("gemini-4-hydrogen-high"),
+                state: WorkerState::Working,
+            },
+        ],
+        Vec::new(),
+    );
+
+    let frame = layout(&snap, 160, 40);
+    assert_frame_geometry(&frame);
+    assert_eq!(frame.graph.stage, Stage::Full);
+    assert_eq!(frame.graph.nodes.len(), 2);
+
+    // Dead leaf is completely excluded from the live tree.
+    assert!(
+        frame
+            .graph
+            .nodes
+            .iter()
+            .all(|n| n.id.as_str() != "w-dead-leaf")
+    );
+    let graph_text = frame.text(Region::Graph);
+    assert!(!graph_text.contains("dead-leaf"), "{graph_text}");
+
+    // Dead parent with an alive child is kept ONLY as a standard dimmed dashed passthrough ancestor.
+    let dead_parent = frame
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id.as_str() == "w-dead-parent")
+        .expect("dead parent passthrough");
+    assert_eq!(dead_parent.shape, Shape::Passthrough);
+    assert_eq!(dead_parent.column, 1);
+    let parent_txt = node_text(&frame, dead_parent).join("\n");
+    assert!(parent_txt.contains('┆'), "{parent_txt}");
+    assert!(parent_txt.contains("stopped · dead-lead"), "{parent_txt}");
+    assert!(
+        !parent_txt.contains('█'),
+        "passthrough dead parent must not render a bee sprite:\n{parent_txt}"
+    );
+    let buf = drawn_buffer(&frame);
+    assert_eq!(
+        buf[(dead_parent.area.x, dead_parent.area.y)].fg,
+        Theme::default().color(Role::Dim)
+    );
+
+    // Alive child remains connected at column 2 as a full working bee card.
+    let alive_child = frame
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id.as_str() == "w-alive-child")
+        .expect("alive child");
+    assert_eq!(alive_child.shape, Shape::Active);
+    assert_eq!(alive_child.column, 2);
+    let child_txt = node_text(&frame, alive_child).join("\n");
+    assert!(child_txt.contains("alive-helper"), "{child_txt}");
+    assert!(child_txt.contains("● working"), "{child_txt}");
+
+    // Legend and footer count both killed workers (`dead-leaf` and `dead-lead`).
+    let legend = frame.text(Region::Legend);
+    assert!(legend.contains("● 1 working"), "{legend}");
+    assert!(legend.contains("× 2 stopped"), "{legend}");
+    let footer = frame.text(Region::Footer);
+    assert!(footer.contains("active 1"), "{footer}");
+    assert!(footer.contains("stopped 2"), "{footer}");
+}
+
+#[test]
+fn all_killed_swarm_workers_shows_coordinator_with_no_active_workers_note() {
+    let snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        false,
+        None,
+        &[
+            NodeSpec {
+                id: "k1",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("killed-1"),
+                model: Some("gemini-4-neon-high"),
+                state: WorkerState::Stopped,
+            },
+            NodeSpec {
+                id: "k2",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("killed-2"),
+                model: Some("gemini-4-neon-high"),
+                state: WorkerState::Stopped,
+            },
+        ],
+        Vec::new(),
+    );
+    assert!(is_swarm_session(&snap));
+
+    let frame = layout(&snap, 120, 30);
+    assert_frame_geometry(&frame);
+    assert!(frame.graph.nodes.is_empty());
+
+    let graph = frame.text(Region::Graph);
+    assert!(graph.contains("main session"), "{graph}");
+    assert!(graph.contains("coordinator ♛"), "{graph}");
+    assert!(graph.contains("(no active workers)"), "{graph}");
+    assert!(!graph.contains("killed-1"), "{graph}");
+    assert!(!graph.contains("killed-2"), "{graph}");
+
+    let legend = frame.text(Region::Legend);
+    assert!(legend.contains("● 0 working"), "{legend}");
+    assert!(legend.contains("○ 0 waiting"), "{legend}");
+    assert!(legend.contains("× 2 stopped"), "{legend}");
+}
+
+#[test]
+fn dual_view_degrades_gracefully_at_narrow_and_boundary_widths() {
+    let with_regular_snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        None,
+        &[
+            NodeSpec {
+                id: "reg",
+                parent: None,
+                kind: Some("Explore"),
+                description: Some("scan"),
+                model: Some("gemini-4-flash"),
+                state: WorkerState::Working,
+            },
+            NodeSpec {
+                id: "sw",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("bee-1"),
+                model: Some("gemini-4-neon-high"),
+                state: WorkerState::Working,
+            },
+        ],
+        Vec::new(),
+    );
+
+    // Below 56 inner cols (e.g. outer width 59 -> inner 55, and down to 1x1), fall back cleanly to single-pane Swarm view.
+    for width in [1u16, 4, 8, 12, 16, 20, 28, 40, 55, 59] {
+        for height in [1u16, 4, 8, 12, 24] {
+            let f = layout(&with_regular_snap, width, height);
+            assert_frame_geometry(&f);
+            let _ = drawn_buffer(&f);
+            if width >= 14 && height >= 10 {
+                let g = f.text(Region::Graph);
+                assert!(
+                    !g.contains("main session"),
+                    "{width}x{height}: expected single-pane fallback below 56 inner cols:\n{g}"
+                );
+            }
+        }
+    }
+
+    // At 60x24 (inner width 56 >= DUAL_VIEW_MIN_COLS), side-by-side dual view engages cleanly.
+    let boundary = layout(&with_regular_snap, 60, 24);
+    assert_frame_geometry(&boundary);
+    let _ = drawn_buffer(&boundary);
+    let g = boundary.text(Region::Graph);
+    assert!(g.contains("│"), "{g}");
+    assert!(g.contains("♛"), "{g}");
+    assert!(g.contains("bee-1"), "{g}");
+    assert!(boundary.graph.nodes.len() == 2);
+
+    // At 90x24, both panes render Stage::Full nodes side by side.
+    let mid = layout(&with_regular_snap, 90, 24);
+    assert_frame_geometry(&mid);
+    let mg = mid.text(Region::Graph);
+    assert!(mg.contains("scan"), "{mg}");
+    assert!(mg.contains("│"), "{mg}");
+    assert!(mg.contains("coord ♛"), "{mg}");
+    assert!(mg.contains("bee-1"), "{mg}");
+
+    // At 150x24, both full titles ("main session" and "coordinator ♛") fit side by side.
+    let wide = layout(&with_regular_snap, 150, 24);
+    assert_frame_geometry(&wide);
+    let wg = wide.text(Region::Graph);
+    assert!(wg.contains("main session"), "{wg}");
+    assert!(wg.contains("│"), "{wg}");
+    assert!(wg.contains("coordinator ♛"), "{wg}");
 }

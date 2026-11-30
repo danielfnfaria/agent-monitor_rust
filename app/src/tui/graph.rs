@@ -12,7 +12,7 @@
 use super::frame::{
     Highlight, LineBuilder, Rectangle, abbreviate, fixed_width, graphemes_with_width,
 };
-use super::layout::{Snapshot, abbreviate_model, indicator};
+use super::layout::{MainSession, Snapshot, abbreviate_model, indicator};
 use super::swarm_art::{
     BeeKind, CROWN_BRIGHT, MINI_BEE_WIDTH, PixelCell, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT,
     SPRITE_WIDTH, SpriteGlyph, WORKING_GREEN, effective_worker_palette, is_swarm_session,
@@ -45,6 +45,12 @@ const MAX_SWARM_NODE_WIDTH: usize = 36;
 const MAX_ROOT_WIDTH: usize = 30;
 const MAX_SWARM_ROOT_WIDTH: usize = 34;
 const MIN_ROOT_WIDTH: usize = 12;
+/// Minimum graph area width (in columns) required for side-by-side Session + Swarm panes.
+const DUAL_VIEW_MIN_COLS: usize = 56;
+/// Width of the subtle vertical divider between Session and Swarm views (` │ `).
+const DUAL_DIVIDER_WIDTH: usize = 3;
+const COMPACT_SESSION_MIN_WIDTH: usize = 22;
+const COMPACT_SESSION_MAX_WIDTH: usize = 28;
 const ARROW: &str = "▶";
 /// Dotted dash of the connector, between the trunk and the arrow (18.6).
 /// Dot that touches the border of the source box, on the exit line.
@@ -181,18 +187,35 @@ struct Node<'a> {
     column: usize,
     live: bool,
     /// Whether this node is a display target (running agents; in Swarm mode,
-    /// also non-running swarm workers so waiting/stopped bees stay visible).
+    /// also alive swarm workers: working, waiting, or unknown).
     target: bool,
 }
 
-/// The tree to draw: running agents plus the passthrough nodes, in pre-order.
+/// The tree to draw: either a single view (standard sessions) or dual
+/// side-by-side views (Session on the left + Coordinator Swarm on the right).
 pub struct Graph<'a> {
+    mode: GraphMode<'a>,
+}
+
+enum GraphMode<'a> {
+    Single(PaneGraph<'a>),
+    Dual {
+        left: PaneGraph<'a>,
+        right: PaneGraph<'a>,
+        natural_left_width: usize,
+    },
+}
+
+/// Single-pane tree to draw: running agents (plus alive swarm workers in Swarm mode)
+/// and passthrough ancestors, in pre-order.
+struct PaneGraph<'a> {
     i: &'a Snapshot,
     nodes: Vec<Node<'a>>,
     max_column: usize,
     live_count: usize,
     has_passthrough: bool,
     swarm: bool,
+    suppress_empty_placeholder: bool,
 }
 
 /// Result of positioning one stage.
@@ -212,14 +235,124 @@ struct Plan {
 
 impl<'a> Graph<'a> {
     pub fn new(i: &'a Snapshot) -> Self {
-        let swarm = is_swarm_session(i);
-        let keep = if swarm {
-            swarm_keep_set(&i.tree)
-        } else {
-            i.tree.closed_ancestors_on_path()
-        };
+        if !is_swarm_session(i) {
+            return Self {
+                mode: GraphMode::Single(PaneGraph::new_standard(i)),
+            };
+        }
+        let swarm_roots = swarm_root_set(&i.tree);
+        let left = PaneGraph::new_session_excluding(i, &swarm_roots);
+        let right = PaneGraph::new_swarm_only(i, &swarm_roots);
+        let natural_left_width = natural_session_root_width(&i.session);
+        Self {
+            mode: GraphMode::Dual {
+                left,
+                right,
+                natural_left_width,
+            },
+        }
+    }
+
+    pub fn requested_height(&self, width: u16) -> u16 {
+        match &self.mode {
+            GraphMode::Single(pane) => pane.requested_height(width),
+            GraphMode::Dual {
+                left,
+                right,
+                natural_left_width,
+            } => {
+                match split_dual_widths(width as usize, !left.nodes.is_empty(), *natural_left_width)
+                {
+                    None => right.requested_height(width),
+                    Some((left_w, _, right_w)) => left
+                        .requested_height(left_w as u16)
+                        .max(right.requested_height(right_w as u16)),
+                }
+            }
+        }
+    }
+
+    pub fn compose(
+        &self,
+        width: u16,
+        height: u16,
+        screen_y: u16,
+        force: Option<Stage>,
+    ) -> Composition {
+        match &self.mode {
+            GraphMode::Single(pane) => pane.compose(width, height, screen_y, force),
+            GraphMode::Dual {
+                left,
+                right,
+                natural_left_width,
+            } => {
+                match split_dual_widths(width as usize, !left.nodes.is_empty(), *natural_left_width)
+                {
+                    None => right.compose(width, height, screen_y, force),
+                    Some((left_w, div_w, right_w)) => {
+                        compose_dual(left, right, left_w, div_w, right_w, height, screen_y, force)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> PaneGraph<'a> {
+    fn new_standard(i: &'a Snapshot) -> Self {
+        let keep = i.tree.closed_ancestors_on_path();
         let mut nodes = Vec::new();
-        descend(&i.tree, &Parent::Session, None, 1, &keep, swarm, &mut nodes);
+        descend(
+            &i.tree,
+            &Parent::Session,
+            None,
+            1,
+            &keep,
+            false,
+            RootFilter::All,
+            &mut nodes,
+        );
+        Self::from_nodes(i, nodes, false, false)
+    }
+
+    fn new_session_excluding(i: &'a Snapshot, swarm_roots: &BTreeSet<AgentId>) -> Self {
+        let keep = session_keep_set(&i.tree, swarm_roots);
+        let mut nodes = Vec::new();
+        descend(
+            &i.tree,
+            &Parent::Session,
+            None,
+            1,
+            &keep,
+            false,
+            RootFilter::Exclude(swarm_roots),
+            &mut nodes,
+        );
+        Self::from_nodes(i, nodes, false, true)
+    }
+
+    fn new_swarm_only(i: &'a Snapshot, swarm_roots: &BTreeSet<AgentId>) -> Self {
+        let keep = swarm_keep_set(&i.tree, swarm_roots);
+        let mut nodes = Vec::new();
+        descend(
+            &i.tree,
+            &Parent::Session,
+            None,
+            1,
+            &keep,
+            true,
+            RootFilter::Only(swarm_roots),
+            &mut nodes,
+        );
+        Self::from_nodes(i, nodes, true, false)
+    }
+
+    fn from_nodes(
+        i: &'a Snapshot,
+        nodes: Vec<Node<'a>>,
+        swarm: bool,
+        suppress_empty_placeholder: bool,
+    ) -> Self {
         let max_column = nodes.iter().map(|n| n.column).max().unwrap_or(0);
         let live_count = nodes.iter().filter(|n| n.live).count();
         let has_passthrough = nodes.iter().any(|n| !n.live);
@@ -230,10 +363,14 @@ impl<'a> Graph<'a> {
             live_count,
             has_passthrough,
             swarm,
+            suppress_empty_placeholder,
         }
     }
 
     fn effective_root_width(&self, cols: usize) -> usize {
+        if self.suppress_empty_placeholder && self.nodes.is_empty() {
+            return cols;
+        }
         if !self.swarm {
             return root_width(cols);
         }
@@ -266,7 +403,7 @@ impl<'a> Graph<'a> {
                 };
         }
         match stage {
-            Stage::Full => 22,
+            Stage::Full => 20,
             Stage::NoName => 16,
             Stage::DescriptionOnly => 10,
             Stage::Mark => 1,
@@ -375,9 +512,9 @@ impl<'a> Graph<'a> {
         let has_advisor = s.advisor.is_some();
         if width < MIN_ROOT_BOX_WIDTH {
             2 + usize::from(has_advisor) + 1
-        } else if width >= 20 {
-            // Top border + 3 sprite rows (or 4 with advisor) + bottom border.
-            SPRITE_HEIGHT + usize::from(has_advisor) + BORDER_LINES as usize
+        } else if width >= 18 {
+            // Top border + 3 content rows (model, effort, status) (+ advisor) + bottom border.
+            3 + usize::from(has_advisor) + BORDER_LINES as usize
         } else {
             // Compact framed coordinator card: 2 content rows (+ advisor) + 2 borders.
             2 + usize::from(has_advisor) + BORDER_LINES as usize
@@ -629,7 +766,7 @@ impl<'a> Graph<'a> {
             }
             let x = column_x(n.column);
             let y = pos.y[u];
-            if self.swarm && is_swarm_worker(n.v) {
+            if self.swarm && is_alive_swarm_worker(n.v) {
                 self.draw_swarm_worker_node(
                     n,
                     stage,
@@ -765,7 +902,7 @@ impl<'a> Graph<'a> {
                     grid.write(gap_x + 3, line, ARROW);
                     let destination = centers.iter().position(|&c| c == line).map(|k| children[k]);
                     let (arrow_color, arrow_bold, pulse_color) = match destination {
-                        Some(d) if self.swarm && is_swarm_worker(self.nodes[d].v) => {
+                        Some(d) if self.swarm && is_alive_swarm_worker(self.nodes[d].v) => {
                             let label = worker_label(self.nodes[d].v);
                             let p = effective_worker_palette(&label, self.nodes[d].v.state);
                             (p.accent, self.nodes[d].live, WORKING_GREEN)
@@ -811,9 +948,14 @@ impl<'a> Graph<'a> {
         }
 
         // Empty state and indicator of hidden ones.
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty() && !self.suppress_empty_placeholder {
+            let msg = if self.swarm {
+                "(no active workers)"
+            } else {
+                "(no agents running)"
+            };
             let mut m = LineBuilder::new();
-            m.fixed("(no agents running)");
+            m.fixed(msg);
             let x = root_w + GAP;
             let line = m.up_to(cols.saturating_sub(x));
             grid.write(x, pos.root_y + rh.saturating_sub(1) / 2, &line);
@@ -940,12 +1082,12 @@ impl<'a> Graph<'a> {
         let mut extra_hl: Vec<(usize, usize, usize, Role, Color, bool)> = Vec::new();
         lines.push(top.clone());
 
-        let with_full_sprite = width >= 20;
+        let with_full_sprite = width >= 18;
         let mut sprite_start_col: Option<usize> = None;
 
         if with_full_sprite {
-            // Layout inside box: `│ [7-col queen bee] [gap] [info text...] │`
-            let gap = if interior >= SPRITE_WIDTH + 16 { 2 } else { 1 };
+            // Layout inside box: `│ [5-col queen bee] [gap] [info text...] │`
+            let gap = if interior >= SPRITE_WIDTH + 18 { 2 } else { 1 };
             let prefix_len = 1 + SPRITE_WIDTH + gap;
             let text_w = interior.saturating_sub(prefix_len);
             let show_labels = text_w >= 17;
@@ -1328,40 +1470,40 @@ impl<'a> Graph<'a> {
             return;
         }
 
-        // Stage::Full — 5-line Swarm Worker Bee Card with 7x3 half-block pixel-art bee!
-        let (top, _) = top_border(w, &[], None, dashed);
+        // Stage::Full — 4-line Swarm Worker Bee Card with roster title + 5x2 half-block bee!
+        let title = abbreviate(&label, interior.saturating_sub(2));
+        let titles: [&str; 1] = [&title];
+        let (top, _) = top_border(
+            w,
+            if title.is_empty() { &[] } else { &titles },
+            None,
+            dashed,
+        );
         let bottom = bottom_border(w, dashed);
-        let prefix_len = 1 + SPRITE_WIDTH + 1; // ` ` + 7-col bee + ` `
+        let prefix_len = 1 + SPRITE_WIDTH + 1; // ` ` + 5-col bee + ` `
         let text_w = interior.saturating_sub(prefix_len);
         let pad = " ".repeat(prefix_len);
 
-        // Interior row 0: worker roster label (bold in worker color).
-        let name_text = abbreviate(&label, text_w);
-        let mut r0 = LineBuilder::new();
-        r0.fixed(&pad);
-        abbreviated_data(&mut r0, &name_text);
-        let line0 = box_line(r0, interior, side);
-
-        // Interior row 1: lifecycle indicator (`● working` / `○ waiting` / `× stopped` / `? unknown`).
+        // Interior row 0: lifecycle indicator (`● working` / `○ waiting` / `? unknown`).
         let status_full = format!("{status_glyph} {status_word}");
         let status_text = abbreviate(&status_full, text_w);
-        let mut r1 = LineBuilder::new();
-        r1.fixed(&pad).fixed(&status_text);
-        let line1 = box_line(r1, interior, side);
+        let mut r0 = LineBuilder::new();
+        r0.fixed(&pad).fixed(&status_text);
+        let line0 = box_line(r0, interior, side);
 
-        // Interior row 2: abbreviated model (dimmed) when present.
+        // Interior row 1: abbreviated model (dimmed) when present.
         let model_text = match v.model.as_deref() {
             Some(m) if !m.trim().is_empty() => abbreviate(&present_model(Some(m)), text_w),
             _ => String::new(),
         };
-        let mut r2 = LineBuilder::new();
-        r2.fixed(&pad);
+        let mut r1 = LineBuilder::new();
+        r1.fixed(&pad);
         if !model_text.is_empty() {
-            abbreviated_data(&mut r2, &model_text);
+            abbreviated_data(&mut r1, &model_text);
         }
-        let line2 = box_line(r2, interior, side);
+        let line1 = box_line(r1, interior, side);
 
-        let lines = [top, line0, line1, line2, bottom];
+        let lines = [top, line0, line1, bottom];
         for (k, l) in lines.iter().enumerate() {
             grid.write(x, y + k, l);
             for (c, lw) in stroke_runs(l) {
@@ -1378,26 +1520,28 @@ impl<'a> Graph<'a> {
             }
         }
 
+        // Top border title: worker roster label in vibrant worker color.
+        let title_w = fixed_width(&title);
+        if title_w > 0 {
+            push_highlight(
+                highlights,
+                screen_y,
+                x + 2,
+                y,
+                title_w,
+                role_for_node,
+                accent,
+                v.state != AgentState::Interrupted,
+            );
+        }
         let text_col = x + 1 + prefix_len;
-        // Row 0: worker label in vibrant worker color (bold when active or waiting).
-        let name_w = fixed_width(&name_text);
-        push_highlight(
-            highlights,
-            screen_y,
-            text_col,
-            y + 1,
-            name_w,
-            role_for_node,
-            accent,
-            v.state != AgentState::Interrupted,
-        );
-        // Row 1: status indicator in lifecycle color.
+        // Interior row 0: status indicator in lifecycle color.
         let status_w = fixed_width(&status_text);
         push_highlight(
             highlights,
             screen_y,
             text_col,
-            y + 2,
+            y + 1,
             status_w,
             if n.live { Role::Running } else { Role::Dim },
             status_color,
@@ -1408,20 +1552,20 @@ impl<'a> Graph<'a> {
                 highlights,
                 screen_y,
                 text_col,
-                y + 2,
+                y + 1,
                 1,
                 Role::Running,
                 status_color,
                 true,
             );
         }
-        // Row 2: model in dim color.
+        // Interior row 1: model in dim color.
         if !model_text.is_empty() {
             push_highlight(
                 highlights,
                 screen_y,
                 text_col,
-                y + 3,
+                y + 2,
                 fixed_width(&model_text),
                 Role::Dim,
                 self.i.theme.color(Role::Dim),
@@ -1429,7 +1573,7 @@ impl<'a> Graph<'a> {
             );
         }
 
-        // Overlay 7x3 half-block pixel-art worker bee sprite!
+        // Overlay 5x2 half-block pixel-art worker bee sprite!
         let sprite = render_bee(
             BeeKind::Worker {
                 state: v.state,
@@ -1443,7 +1587,7 @@ impl<'a> Graph<'a> {
     }
 
     /// Renders a non-swarm helper subagent inside a Swarm session at `Stage::Full`
-    /// (5 lines tall so it aligns with sibling/parent Swarm worker bee cards).
+    /// (4 lines tall so it aligns with sibling/parent Swarm worker bee cards).
     #[allow(clippy::too_many_arguments)]
     fn draw_swarm_helper_full_node(
         &self,
@@ -1465,7 +1609,6 @@ impl<'a> Graph<'a> {
         if let Some(top) = base_lines.first() {
             lines.push(top.clone());
         }
-        lines.push(blank.clone());
         if let Some(mid) = base_lines.get(1) {
             lines.push(mid.clone());
         }
@@ -1507,7 +1650,7 @@ impl<'a> Graph<'a> {
             }
         }
         for (k, c, lw, role) in marks {
-            let mapped_k = if k == 0 { 0 } else { k + 1 };
+            let mapped_k = if k >= 2 { k + 1 } else { k };
             let p = role.unwrap_or(family);
             push_highlight(
                 highlights,
@@ -1723,18 +1866,82 @@ fn cell_of_char(line: &str, target: char) -> Option<usize> {
     None
 }
 
-/// All agent IDs to retain in Swarm mode: every running agent, every swarm
-/// worker (working, waiting, stopped, or unknown), and all of their ancestors.
-fn swarm_keep_set(tree: &Tree) -> BTreeSet<AgentId> {
+/// Alive swarm workers: working (`Running`), waiting (`Completed`), or `Unknown`.
+/// Killed/dead workers (`Interrupted`) are excluded from the live tree unless
+/// needed as a passthrough ancestor for an alive descendant.
+fn is_alive_swarm_worker(agent: &AgentView) -> bool {
+    is_swarm_worker(agent) && agent.state != AgentState::Interrupted
+}
+
+enum RootFilter<'a> {
+    All,
+    Exclude(&'a BTreeSet<AgentId>),
+    Only(&'a BTreeSet<AgentId>),
+}
+
+impl RootFilter<'_> {
+    fn allows(&self, id: &AgentId) -> bool {
+        match self {
+            RootFilter::All => true,
+            RootFilter::Exclude(excluded) => !excluded.contains(id),
+            RootFilter::Only(included) => included.contains(id),
+        }
+    }
+}
+
+/// Top-level `Parent::Session` children whose subtrees belong to the Swarm view.
+fn swarm_root_set(tree: &Tree) -> BTreeSet<AgentId> {
+    let mut roots = BTreeSet::new();
+    for agent in tree.agents() {
+        if is_swarm_worker(agent) {
+            if let Some(path) = tree.path_to(&agent.id) {
+                if let Some(top) = path.first() {
+                    roots.insert(top.id.clone());
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Ancestors of running non-swarm agents rooted outside `swarm_roots`.
+fn session_keep_set(tree: &Tree, swarm_roots: &BTreeSet<AgentId>) -> BTreeSet<AgentId> {
     let mut keep = BTreeSet::new();
     for agent in tree.agents() {
-        if agent.state == AgentState::Running || is_swarm_worker(agent) {
-            if let Some(path) = tree.path_to(&agent.id) {
+        if agent.state != AgentState::Running {
+            continue;
+        }
+        if let Some(path) = tree.path_to(&agent.id) {
+            if path
+                .first()
+                .is_some_and(|top| !swarm_roots.contains(&top.id))
+            {
                 for ancestor in path {
                     keep.insert(ancestor.id.clone());
                 }
-            } else {
-                keep.insert(agent.id.clone());
+            }
+        }
+    }
+    keep
+}
+
+/// All agent IDs to retain in Swarm mode: every running agent and every alive
+/// swarm worker (working, waiting, or unknown), plus all of their ancestors
+/// (which preserves an `Interrupted` parent solely as a passthrough if it still
+/// has an alive descendant).
+fn swarm_keep_set(tree: &Tree, swarm_roots: &BTreeSet<AgentId>) -> BTreeSet<AgentId> {
+    let mut keep = BTreeSet::new();
+    for agent in tree.agents() {
+        if agent.state == AgentState::Running || is_alive_swarm_worker(agent) {
+            if let Some(path) = tree.path_to(&agent.id) {
+                if path
+                    .first()
+                    .is_some_and(|top| swarm_roots.contains(&top.id))
+                {
+                    for ancestor in path {
+                        keep.insert(ancestor.id.clone());
+                    }
+                }
             }
         }
     }
@@ -1750,6 +1957,7 @@ fn swarm_priority(state: AgentState) -> u8 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn descend<'a>(
     tree: &'a Tree,
     parent: &Parent,
@@ -1757,14 +1965,18 @@ fn descend<'a>(
     column: usize,
     keep: &BTreeSet<AgentId>,
     swarm: bool,
+    root_filter: RootFilter<'_>,
     out: &mut Vec<Node<'a>>,
 ) {
     for child in tree.children(parent) {
+        if parent_idx.is_none() && !root_filter.allows(&child.id) {
+            continue;
+        }
         let live = child.state == AgentState::Running;
         if !live && !keep.contains(&child.id) {
             continue;
         }
-        let target = live || (swarm && is_swarm_worker(child));
+        let target = live || (swarm && is_alive_swarm_worker(child));
         let idx = out.len();
         out.push(Node {
             v: child,
@@ -1784,9 +1996,139 @@ fn descend<'a>(
             column + 1,
             keep,
             swarm,
+            RootFilter::All,
             out,
         );
     }
+}
+
+fn natural_session_root_width(s: &MainSession) -> usize {
+    let title_w = 18;
+    let model_w = 14 + fixed_width(&present_model(s.model.as_deref()));
+    let advisor_w = s
+        .advisor
+        .as_deref()
+        .map(|a| 14 + fixed_width(&present_model(Some(a))))
+        .unwrap_or(0);
+    let effort_w = match s.effort.as_deref() {
+        Some(e) => {
+            let graphic = if effort_graphic(e).is_some() { 6 } else { 0 };
+            14 + graphic + fixed_width(&sanitize(e))
+        }
+        None => 14 + fixed_width("unknown"),
+    };
+    title_w.max(model_w).max(advisor_w).max(effort_w)
+}
+
+fn split_dual_widths(
+    cols: usize,
+    has_left_nodes: bool,
+    natural_left_width: usize,
+) -> Option<(usize, usize, usize)> {
+    if cols < DUAL_VIEW_MIN_COLS {
+        return None;
+    }
+    let usable = cols - DUAL_DIVIDER_WIDTH;
+    let left_w = if has_left_nodes {
+        ((usable * 2) / 5).max(COMPACT_SESSION_MIN_WIDTH)
+    } else {
+        let max_for_right = usable
+            .saturating_sub(34)
+            .clamp(20, COMPACT_SESSION_MAX_WIDTH);
+        natural_left_width
+            .clamp(COMPACT_SESSION_MIN_WIDTH, COMPACT_SESSION_MAX_WIDTH)
+            .min(max_for_right)
+    };
+    let right_w = usable - left_w;
+    Some((left_w, DUAL_DIVIDER_WIDTH, right_w))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_dual(
+    left: &PaneGraph<'_>,
+    right: &PaneGraph<'_>,
+    left_w: usize,
+    div_w: usize,
+    right_w: usize,
+    height: u16,
+    screen_y: u16,
+    force: Option<Stage>,
+) -> Composition {
+    let left_force = (!left.nodes.is_empty()).then_some(force).flatten();
+    let left_comp = left.compose(left_w as u16, height, screen_y, left_force);
+    let mut right_comp = right.compose(right_w as u16, height, screen_y, force);
+
+    let rows = height as usize;
+    let mut lines = Vec::with_capacity(rows);
+    let mut highlights = left_comp.info.highlights;
+    let div_x = left_w + 1;
+    let div_color = left.i.theme.color(Role::Dim);
+    for r in 0..rows {
+        let l_line = left_comp.lines.get(r).map(String::as_str).unwrap_or("");
+        let r_line = right_comp.lines.get(r).map(String::as_str).unwrap_or("");
+        let pad = left_w.saturating_sub(fixed_width(l_line));
+        let mut combined = String::with_capacity(l_line.len() + pad + div_w + r_line.len());
+        combined.push_str(l_line);
+        for _ in 0..pad {
+            combined.push(' ');
+        }
+        combined.push_str(" │");
+        if !r_line.is_empty() {
+            combined.push(' ');
+            combined.push_str(r_line);
+        }
+        lines.push(combined);
+        push_highlight(
+            &mut highlights,
+            screen_y,
+            div_x,
+            r,
+            1,
+            Role::Dim,
+            div_color,
+            false,
+        );
+    }
+
+    let x_offset = (left_w + div_w) as u16;
+    if let Some(root) = right_comp.info.root.as_mut() {
+        root.x += x_offset;
+    }
+    for n in &mut right_comp.info.nodes {
+        n.area.x += x_offset;
+        n.arrow.0 += x_offset;
+    }
+    for h in &mut right_comp.info.highlights {
+        h.x += x_offset;
+    }
+    for p in &mut right_comp.info.pixel_cells {
+        p.x += x_offset;
+    }
+
+    let mut nodes = left_comp.info.nodes;
+    nodes.extend(right_comp.info.nodes);
+    highlights.extend(right_comp.info.highlights);
+
+    let info = GraphInfo {
+        stage: right_comp.info.stage,
+        live_count: left_comp.info.live_count + right_comp.info.live_count,
+        hidden: left_comp.info.hidden + right_comp.info.hidden,
+        hidden_by_width: left_comp.info.hidden_by_width + right_comp.info.hidden_by_width,
+        free_lines: right_comp.info.free_lines,
+        min_column: right_comp.info.min_column,
+        node_height: right_comp.info.node_height,
+        node_width: right_comp.info.node_width,
+        visible_columns: right_comp.info.visible_columns,
+        total_columns: right_comp.info.total_columns,
+        root: right_comp.info.root,
+        nodes,
+        highlights,
+        pixel_cells: right_comp.info.pixel_cells,
+        candidates: right_comp.info.candidates,
+        indicator: left_comp.info.indicator || right_comp.info.indicator,
+    };
+
+    Composition { lines, info }
 }
 
 pub fn state_text(state: AgentState) -> &'static str {

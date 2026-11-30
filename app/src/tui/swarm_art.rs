@@ -12,9 +12,9 @@ use domain::{AgentState, AgentView, SessionPlatform};
 use ratatui::style::Color;
 
 /// Width of a full pixel-art bee sprite in terminal cells.
-pub const SPRITE_WIDTH: usize = 7;
-/// Height of a full pixel-art bee sprite in terminal rows (6 pixel rows via half-blocks).
-pub const SPRITE_HEIGHT: usize = 3;
+pub const SPRITE_WIDTH: usize = 5;
+/// Height of a full pixel-art bee sprite in terminal rows (4 pixel rows via half-blocks).
+pub const SPRITE_HEIGHT: usize = 2;
 /// Width of the compact micro-bee badge used on degraded 3-line cards.
 pub const MINI_BEE_WIDTH: usize = 2;
 
@@ -267,62 +267,50 @@ use Pixel::{
 
 /// Queen Bee (wings up / frame 0): 3-prong gold crown + flapping wing + striped body.
 const QUEEN_UP: PixelGrid = [
-    [O, C, O, C, W, V, O],
-    [O, K, C, K, W, W, V],
-    [L, L, B, S, B, S, O],
-    [L, E, L, S, B, S, D],
-    [O, B, D, S, D, S, O],
-    [O, O, S, O, S, O, O],
+    [C, O, C, W, V],
+    [K, C, K, W, S],
+    [L, E, B, S, B],
+    [O, D, S, D, O],
 ];
 
 /// Queen Bee (wings mid / frame 1 or idle): steady crown + gently lowered wing.
 const QUEEN_MID: PixelGrid = [
-    [O, C, O, C, O, W, V],
-    [O, K, C, K, W, W, O],
-    [L, L, B, S, B, S, O],
-    [L, E, L, S, B, S, D],
-    [O, B, D, S, D, S, O],
-    [O, O, S, O, S, O, O],
+    [C, O, C, O, W],
+    [K, C, K, W, V],
+    [L, E, B, S, B],
+    [O, D, S, D, O],
 ];
 
 /// Awake worker bee (wings high / frame 0).
 const WORKER_UP: PixelGrid = [
-    [O, O, O, W, V, O, O],
-    [O, O, W, W, W, V, O],
-    [L, L, B, S, B, S, O],
-    [L, E, L, S, B, S, D],
-    [O, B, D, S, D, S, O],
-    [O, O, S, O, S, O, O],
+    [O, O, W, V, O],
+    [L, L, W, W, S],
+    [L, E, B, S, B],
+    [O, D, S, D, O],
 ];
 
 /// Awake worker bee (wings fluttered / frame 1).
 const WORKER_FLUTTER: PixelGrid = [
-    [O, O, O, O, W, V, O],
-    [O, O, O, W, W, V, O],
-    [L, L, B, S, B, S, O],
-    [L, E, L, S, B, S, D],
-    [O, B, D, S, D, S, O],
-    [O, O, S, O, S, O, O],
+    [O, O, O, W, V],
+    [L, L, B, W, S],
+    [L, E, B, S, B],
+    [O, D, S, D, O],
 ];
 
 /// Sleeping / waiting worker bee (tucked wing + closed eye; `z` drawn at cell (0, 0)).
 const WORKER_SLEEP: PixelGrid = [
-    [O, O, O, O, O, O, O],
-    [O, O, O, V, W, V, O],
-    [L, B, B, S, B, S, O],
-    [L, S, L, S, B, S, D],
-    [O, B, D, S, D, S, O],
-    [O, O, S, O, S, O, O],
+    [O, O, O, V, O],
+    [O, L, B, W, S],
+    [L, S, B, S, B],
+    [O, D, S, D, O],
 ];
 
 /// Stopped / unknown worker bee (folded wing, no `z`).
 const WORKER_STOPPED: PixelGrid = [
-    [O, O, O, O, O, O, O],
-    [O, O, O, V, W, V, O],
-    [L, B, B, S, B, S, O],
-    [L, E, L, S, B, S, D],
-    [O, B, D, S, D, S, O],
-    [O, O, S, O, S, O, O],
+    [O, O, O, V, O],
+    [L, B, B, W, S],
+    [L, E, B, S, B],
+    [O, D, S, D, O],
 ];
 
 /// Which bee variant to render.
@@ -395,7 +383,7 @@ const fn color_eq(a: Color, b: Color) -> bool {
     }
 }
 
-/// Renders a full 7x3 half-block pixel-art bee sprite onto a stack-allocated
+/// Renders a full 5x2 half-block pixel-art bee sprite onto a stack-allocated
 /// matrix (zero heap allocations).
 pub fn render_bee(
     kind: BeeKind,
@@ -549,10 +537,10 @@ mod tests {
             },
             QUEEN_PALETTE,
         );
-        // Crown sits on top row cols 1..=3.
+        // Crown sits on top row cols 0..=2.
+        assert_eq!(sprite[0][0].fg, Some(CROWN_BRIGHT));
         assert_eq!(sprite[0][1].fg, Some(CROWN_BRIGHT));
         assert_eq!(sprite[0][2].fg, Some(CROWN_BRIGHT));
-        assert_eq!(sprite[0][3].fg, Some(CROWN_BRIGHT));
         // Uses half-block characters.
         let chars: Vec<char> = sprite.iter().flatten().map(|g| g.ch).collect();
         assert!(chars.contains(&'▀') && chars.contains(&'▄') && chars.contains(&'█'));
@@ -575,7 +563,8 @@ mod tests {
             },
             palette,
         );
-        assert_eq!(awake[0][0].ch, ' ');
+        assert_ne!(awake[0][0].ch, 'z');
+        assert!(awake.iter().flatten().all(|g| g.ch != 'z'));
         assert_eq!(asleep[0][0].ch, 'z');
         assert_eq!(asleep[0][0].fg, Some(SLEEP_MUTED));
     }
