@@ -237,7 +237,7 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// Deterministic Kitty Graphics Protocol image ID (`>= 100_000`) for a sprite key.
 pub const fn kitty_image_id(key: SpriteKey) -> u32 {
-    KITTY_IMAGE_ID_BASE + key.palette.slot_index() * 16 + key.variant.slot_index()
+    KITTY_IMAGE_ID_BASE + key.palette.slot_index() * 32 + key.variant.slot_index()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

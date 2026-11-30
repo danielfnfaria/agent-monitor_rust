@@ -11,10 +11,12 @@ use app::tui::frame::{Frame, Region, graphemes_with_width, width_by_grapheme};
 use app::tui::graph::{FrameNode, Shape, Stage};
 use app::tui::layout::{MainSession, Snapshot, View, layout, layout_with_stage};
 use app::tui::swarm_art::{
-    CROWN_BRIGHT, MINI_BEE_WIDTH, PaletteKey, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT,
-    SPRITE_WIDTH, STOPPED_COLOR, SpriteVariant, WORKING_GREEN, effective_worker_palette,
-    is_swarm_session, worker_palette,
+    CLAUDE_LEAD_PALETTE, CROWN_BRIGHT, MINI_BEE_WIDTH, MascotKind, PaletteKey, PaletteTone,
+    QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT, SPRITE_WIDTH, STOPPED_COLOR, SpriteKey,
+    SpriteVariant, WORKER_PALETTES, WORKING_GREEN, active_mascot, effective_worker_palette,
+    is_swarm_session, rasterize_sprite_rgba, worker_palette,
 };
+use app::tui::term_gfx::kitty_image_id;
 use app::tui::theme::{Role, Theme};
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
@@ -272,7 +274,27 @@ fn swarm_visuals_activate_only_for_antigravity_with_swarm_kind() {
     assert!(swarm_frame.text(Region::Graph).contains('♛'));
     assert!(!swarm_frame.graph.pixel_cells.is_empty());
 
-    // Claude Code session even with kind == "swarm" must NOT activate Swarm visuals.
+    // Claude Code session WITHOUT any agents stays 100% standard single `main session` view.
+    let claude_empty = build_snapshot(
+        Some(SessionPlatform::ClaudeCode),
+        true,
+        None,
+        &[],
+        Vec::new(),
+    );
+    assert!(!is_swarm_session(&claude_empty));
+    assert_eq!(active_mascot(&claude_empty), None);
+    let claude_empty_frame = layout(&claude_empty, 140, 40);
+    assert!(
+        claude_empty_frame
+            .text(Region::Graph)
+            .contains("main session")
+    );
+    assert!(!claude_empty_frame.text(Region::Graph).contains('♛'));
+    assert!(claude_empty_frame.graph.pixel_cells.is_empty());
+    assert!(claude_empty_frame.graph.sprite_placements.is_empty());
+
+    // Claude Code session WITH agents activates Octopus dual view (NOT Bee Swarm).
     let claude_snap = build_snapshot(
         Some(SessionPlatform::ClaudeCode),
         true,
@@ -280,18 +302,22 @@ fn swarm_visuals_activate_only_for_antigravity_with_swarm_kind() {
         &[NodeSpec {
             id: "c1",
             parent: None,
-            kind: Some("swarm"),
-            description: Some("worker"),
+            kind: Some("Explore"),
+            description: Some("scan repo"),
             model: Some("claude-sonnet-4-5"),
             state: WorkerState::Working,
         }],
         Vec::new(),
     );
     assert!(!is_swarm_session(&claude_snap));
+    assert_eq!(active_mascot(&claude_snap), Some(MascotKind::Octopus));
     let claude_frame = layout(&claude_snap, 140, 40);
-    assert!(claude_frame.text(Region::Graph).contains("main session"));
-    assert!(!claude_frame.text(Region::Graph).contains("coordinator"));
-    assert!(claude_frame.graph.pixel_cells.is_empty());
+    let claude_graph = claude_frame.text(Region::Graph);
+    assert!(claude_graph.contains("main session"), "{claude_graph}");
+    assert!(claude_graph.contains("claude ♛"), "{claude_graph}");
+    assert!(!claude_graph.contains("coordinator"), "{claude_graph}");
+    assert!(!claude_frame.graph.pixel_cells.is_empty());
+    assert!(!claude_frame.graph.sprite_placements.is_empty());
 
     // Regular Antigravity session without any kind == "swarm" node must NOT activate Swarm visuals.
     let regular_ag = build_snapshot(
@@ -1440,22 +1466,20 @@ fn advisor_keeps_main_session_and_coordinator_at_identical_5_row_height() {
 
 #[test]
 fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression() {
-    // 1. Non-Swarm sessions emit zero sprite placements.
-    let claude = build_snapshot(
+    // 1. Sessions without an active mascot emit zero sprite placements.
+    let claude_no_agents = build_snapshot(
         Some(SessionPlatform::ClaudeCode),
         true,
         None,
-        &[NodeSpec {
-            id: "a1",
-            parent: None,
-            kind: Some("Explore"),
-            description: Some("scan"),
-            model: Some("claude-sonnet-4-6"),
-            state: WorkerState::Working,
-        }],
+        &[],
         Vec::new(),
     );
-    assert!(layout(&claude, 120, 30).graph.sprite_placements.is_empty());
+    assert!(
+        layout(&claude_no_agents, 120, 30)
+            .graph
+            .sprite_placements
+            .is_empty()
+    );
 
     let ag_non_swarm = build_snapshot(
         Some(SessionPlatform::Antigravity),
@@ -1476,6 +1500,57 @@ fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression
             .graph
             .sprite_placements
             .is_empty()
+    );
+
+    // Claude Code WITH active subagents emits OctopusLead + OctopusAgent sprite placements.
+    let claude_with_agents = build_snapshot(
+        Some(SessionPlatform::ClaudeCode),
+        true,
+        None,
+        &[NodeSpec {
+            id: "a1",
+            parent: None,
+            kind: Some("Explore"),
+            description: Some("scan"),
+            model: Some("claude-sonnet-4-6"),
+            state: WorkerState::Working,
+        }],
+        Vec::new(),
+    );
+    let claude_f0 = layout(&claude_with_agents, 120, 30);
+    assert_frame_geometry(&claude_f0);
+    assert!(
+        claude_f0
+            .graph
+            .sprite_placements
+            .iter()
+            .any(|p| p.sprite.palette == PaletteKey::ClaudeLead
+                && p.sprite.variant == SpriteVariant::OctopusLeadWorking0)
+    );
+    assert!(
+        claude_f0
+            .graph
+            .sprite_placements
+            .iter()
+            .any(
+                |p| p.sprite.palette == PaletteKey::for_worker("a1", domain::AgentState::Running)
+                    && p.sprite.variant == SpriteVariant::OctopusAgentWorking0
+            )
+    );
+    let claude_f1 = layout(&claude_with_agents.with_tick(1), 120, 30);
+    assert!(
+        claude_f1
+            .graph
+            .sprite_placements
+            .iter()
+            .any(|p| p.sprite.variant == SpriteVariant::OctopusLeadWorking1)
+    );
+    assert!(
+        claude_f1
+            .graph
+            .sprite_placements
+            .iter()
+            .any(|p| p.sprite.variant == SpriteVariant::OctopusAgentWorking1)
     );
 
     // 2. Swarm dual-pane: QueenWorking0 / QueenWorking1 vs QueenWaiting + worker variants + exact offsets.
@@ -1623,6 +1698,425 @@ fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression
                     sp.col + c,
                     sp.row + r
                 );
+            }
+        }
+    }
+}
+
+fn claude_snapshot(
+    busy: bool,
+    advisor: Option<&str>,
+    specs: &[NodeSpec<'_>],
+    logs: Vec<LogEntry>,
+) -> Snapshot {
+    let mut snap = build_snapshot(
+        Some(SessionPlatform::ClaudeCode),
+        busy,
+        advisor,
+        specs,
+        logs,
+    );
+    snap.session.model = Some("claude-opus-4-5".into());
+    snap.session.effort = Some("high".into());
+    snap
+}
+
+#[test]
+fn claude_octopus_dual_view_renders_crowned_lead_and_colored_subagents_aligned_at_4_rows() {
+    let now = fixed_now();
+    let specs = [
+        NodeSpec {
+            id: "cc-explore",
+            parent: None,
+            kind: Some("Explore"),
+            description: Some("scan auth flow"),
+            model: Some("claude-haiku-4-5"),
+            state: WorkerState::Working,
+        },
+        NodeSpec {
+            id: "cc-plan",
+            parent: Some("cc-explore"),
+            kind: None,
+            description: Some("draft architecture"),
+            model: None,
+            state: WorkerState::Working,
+        },
+        NodeSpec {
+            id: "cc-unknown",
+            parent: None,
+            kind: None,
+            description: None,
+            model: None,
+            state: WorkerState::Unknown,
+        },
+    ];
+    let logs = vec![LogEntry {
+        timestamp: now,
+        seq: 1,
+        origin: Origin::Subagent(AgentId::new("cc-explore")),
+        kind: LogKind::Tool,
+        text: "rg auth".into(),
+    }];
+    let snap = claude_snapshot(true, None, &specs, logs);
+    assert_eq!(active_mascot(&snap), Some(MascotKind::Octopus));
+
+    let frame = layout(&snap, 160, 45);
+    assert_frame_geometry(&frame);
+    assert_eq!(frame.graph.stage, Stage::Full);
+    assert_eq!(frame.graph.nodes.len(), 3);
+
+    let graph_block = frame.block(Region::Graph).expect("graph");
+    let claude_root = frame.graph.root.expect("claude root");
+    let buf = drawn_buffer(&frame);
+
+    // Compact left `main session` + vertical divider `│` + right `claude ♛` aligned at 4 rows.
+    let div_col = (graph_block.area.x..claude_root.x)
+        .find(|&x| {
+            (0..graph_block.area.height).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│")
+        })
+        .expect("vertical divider");
+    let left_pane_width = div_col - graph_block.area.x - 1;
+    assert!((22..=28).contains(&left_pane_width), "{left_pane_width}");
+    assert_eq!(claude_root.height, 4);
+    assert_eq!(claude_root.x, div_col + 2);
+
+    let root_lines = root_text(&frame);
+    let root_joined = root_lines.join("\n");
+    assert!(root_lines[0].contains("claude ♛ ⠋"), "{root_joined}");
+    assert!(root_joined.contains("model:"), "{root_joined}");
+    assert!(root_joined.contains("opus-4.5"), "{root_joined}");
+    assert!(root_joined.contains("effort:"), "{root_joined}");
+    assert!(root_joined.contains("▮▮▮▯▯ high"), "{root_joined}");
+    assert!(root_joined.contains('▀') && root_joined.contains('▄'));
+    assert_eq!(
+        buf[(claude_root.x, claude_root.y)].fg,
+        CLAUDE_LEAD_PALETTE.accent
+    );
+
+    // Crown bright RGB color appears on the pixel octopus.
+    assert!(
+        (claude_root.y..claude_root.y + claude_root.height).any(|y| {
+            (claude_root.x..claude_root.x + claude_root.width)
+                .any(|x| buf[(x, y)].fg == CROWN_BRIGHT)
+        })
+    );
+
+    let by_id = |id: &str| {
+        frame
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id.as_str() == id)
+            .expect(id)
+    };
+
+    // 1. Explore agent (kind + distinct description -> `model:` + `task:`).
+    let explore = by_id("cc-explore");
+    assert_eq!(explore.column, 1);
+    assert_eq!(explore.area.height, 4);
+    let explore_lines = node_text(&frame, explore);
+    let explore_txt = explore_lines.join("\n");
+    assert!(explore_lines[0].contains("Explore ●"), "{explore_txt}");
+    assert!(
+        explore_lines[1].contains("model:  haiku-4.5"),
+        "{explore_txt}"
+    );
+    assert!(
+        explore_lines[2].contains("task:   scan auth flow"),
+        "{explore_txt}"
+    );
+    assert_eq!(
+        buf[(explore.area.x, explore.area.y)].fg,
+        worker_palette("cc-explore").accent
+    );
+
+    // 2. Nested depth-2 agent (no model, description used as title -> `kind:   agent` + `status: working`).
+    let plan = by_id("cc-plan");
+    assert_eq!(plan.column, 2);
+    assert!(plan.area.x > explore.area.x + explore.area.width);
+    let plan_lines = node_text(&frame, plan);
+    let plan_txt = plan_lines.join("\n");
+    assert!(plan_lines[0].contains("draft architecture ●"), "{plan_txt}");
+    assert!(plan_lines[1].contains("kind:   agent"), "{plan_txt}");
+    assert!(plan_lines[2].contains("status: working"), "{plan_txt}");
+    let (ax, ay) = plan.arrow;
+    assert_eq!(buf[(ax, ay)].symbol(), "▶");
+    assert_eq!(buf[(ax - 1, ay)].symbol(), "┈");
+
+    // 3. Unknown state agent (falls back to short id `cc-unknown` / `nown`, `status: unknown`).
+    let unknown = by_id("cc-unknown");
+    let unknown_lines = node_text(&frame, unknown);
+    let unknown_txt = unknown_lines.join("\n");
+    assert!(unknown_lines[0].contains("?"), "{unknown_txt}");
+    assert!(
+        unknown_lines[2].contains("status: unknown"),
+        "{unknown_txt}"
+    );
+
+    // Log actor for `cc-explore` uses its matching Octopus palette accent color.
+    let log_block = frame.block(Region::Log).expect("log");
+    let explore_accent = worker_palette("cc-explore").accent;
+    let saw_log_actor = (log_block.area.y..log_block.area.y + log_block.area.height).any(|y| {
+        (log_block.area.x..log_block.area.x + log_block.area.width)
+            .any(|x| buf[(x, y)].fg == explore_accent)
+    });
+    assert!(
+        saw_log_actor,
+        "Claude subagent log actor must match Octopus palette"
+    );
+
+    // Advisor keeps both `main session` and `claude ♛` aligned at 5 rows.
+    let advisor_snap = claude_snapshot(true, Some("claude-opus-4-6"), &specs[..1], Vec::new());
+    let advisor_frame = layout(&advisor_snap, 160, 40);
+    assert_eq!(advisor_frame.graph.root.expect("root").height, 5);
+    assert!(root_text(&advisor_frame).join("\n").contains("advisor:"));
+}
+
+#[test]
+fn claude_octopus_excludes_finished_and_stopped_unless_passthrough_and_counts_in_legend() {
+    let snap = claude_snapshot(
+        false,
+        None,
+        &[
+            NodeSpec {
+                id: "done-leaf",
+                parent: None,
+                kind: Some("Explore"),
+                description: Some("finished-leaf"),
+                model: Some("claude-haiku-4-5"),
+                state: WorkerState::Waiting,
+            },
+            NodeSpec {
+                id: "stopped-leaf",
+                parent: None,
+                kind: Some("Plan"),
+                description: Some("killed-leaf"),
+                model: Some("claude-sonnet-4-5"),
+                state: WorkerState::Stopped,
+            },
+            NodeSpec {
+                id: "done-parent",
+                parent: None,
+                kind: Some("general-purpose"),
+                description: Some("parent-done"),
+                model: Some("claude-sonnet-4-5"),
+                state: WorkerState::Waiting,
+            },
+            NodeSpec {
+                id: "active-child",
+                parent: Some("done-parent"),
+                kind: Some("Explore"),
+                description: Some("live-child"),
+                model: Some("claude-haiku-4-5"),
+                state: WorkerState::Working,
+            },
+        ],
+        Vec::new(),
+    );
+
+    let frame = layout(&snap, 160, 40);
+    assert_frame_geometry(&frame);
+    assert_eq!(frame.graph.stage, Stage::Full);
+    // Only `done-parent` (passthrough) + `active-child` (active) remain in the live tree.
+    assert_eq!(frame.graph.nodes.len(), 2);
+    let graph_text = frame.text(Region::Graph);
+    assert!(!graph_text.contains("finished-leaf"), "{graph_text}");
+    assert!(!graph_text.contains("killed-leaf"), "{graph_text}");
+
+    let parent = frame
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id.as_str() == "done-parent")
+        .expect("passthrough parent");
+    assert_eq!(parent.shape, Shape::Passthrough);
+    assert_eq!(parent.area.height, 4);
+    let parent_txt = node_text(&frame, parent).join("\n");
+    assert!(parent_txt.contains('┆'), "{parent_txt}");
+    assert!(parent_txt.contains("done · parent-done"), "{parent_txt}");
+
+    let child = frame
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id.as_str() == "active-child")
+        .expect("active child");
+    assert_eq!(child.shape, Shape::Active);
+    assert_eq!(child.column, 2);
+    assert_eq!(child.area.height, 4);
+
+    // Legend & footer count all active (1), done (2), and stopped (1).
+    let legend = frame.text(Region::Legend);
+    assert!(legend.contains("♛ claude"), "{legend}");
+    assert!(legend.contains("● 1 working"), "{legend}");
+    assert!(legend.contains("✓ 2 done"), "{legend}");
+    assert!(legend.contains("× 1 stopped"), "{legend}");
+    let legend_block = frame.block(Region::Legend).expect("legend");
+    let buf = drawn_buffer(&frame);
+    assert_eq!(
+        buf[(legend_block.area.x, legend_block.area.y)].fg,
+        CLAUDE_LEAD_PALETTE.body
+    );
+
+    let footer = frame.text(Region::Footer);
+    assert!(footer.contains("active 1"), "{footer}");
+    assert!(footer.contains("done 2"), "{footer}");
+    assert!(footer.contains("stopped 1"), "{footer}");
+}
+
+#[test]
+fn claude_octopus_zero_active_shows_lead_and_no_active_agents_note() {
+    let snap = claude_snapshot(
+        false,
+        None,
+        &[NodeSpec {
+            id: "done-only",
+            parent: None,
+            kind: Some("Explore"),
+            description: Some("finished-task"),
+            model: Some("claude-haiku-4-5"),
+            state: WorkerState::Waiting,
+        }],
+        Vec::new(),
+    );
+    assert_eq!(active_mascot(&snap), Some(MascotKind::Octopus));
+
+    let frame = layout(&snap, 120, 30);
+    assert_frame_geometry(&frame);
+    assert!(frame.graph.nodes.is_empty());
+
+    let graph = frame.text(Region::Graph);
+    assert!(graph.contains("main session"), "{graph}");
+    assert!(graph.contains("claude ♛ ○"), "{graph}");
+    assert!(graph.contains("(no active agents)"), "{graph}");
+    assert!(!graph.contains("finished-task"), "{graph}");
+    // Idle lead octopus shows sleeping `z` in half-block sprite and emits OctopusLeadWaiting.
+    assert!(root_text(&frame)[1].contains('z'));
+    assert!(frame.graph.sprite_placements.iter().any(|p| {
+        p.sprite.palette == PaletteKey::ClaudeLead
+            && p.sprite.variant == SpriteVariant::OctopusLeadWaiting
+    }));
+
+    let legend = frame.text(Region::Legend);
+    assert!(legend.contains("♛ claude"), "{legend}");
+    assert!(legend.contains("● 0 working"), "{legend}");
+    assert!(legend.contains("✓ 1 done"), "{legend}");
+    assert!(!legend.contains("stopped"), "{legend}");
+}
+
+#[test]
+fn claude_octopus_sprites_have_unique_kitty_ids_and_clean_narrow_degradation() {
+    // 1. Every Bee + Octopus sprite & palette combination produces a unique Kitty ID >= 100_000.
+    let all_variants = [
+        SpriteVariant::QueenWorking0,
+        SpriteVariant::QueenWorking1,
+        SpriteVariant::QueenWaiting,
+        SpriteVariant::WorkerWorking0,
+        SpriteVariant::WorkerWorking1,
+        SpriteVariant::WorkerWaiting,
+        SpriteVariant::WorkerStopped,
+        SpriteVariant::MiniQueen,
+        SpriteVariant::MiniWorkerWorking,
+        SpriteVariant::MiniWorkerWaiting,
+        SpriteVariant::MiniWorkerStopped,
+        SpriteVariant::OctopusLeadWorking0,
+        SpriteVariant::OctopusLeadWorking1,
+        SpriteVariant::OctopusLeadWaiting,
+        SpriteVariant::OctopusAgentWorking0,
+        SpriteVariant::OctopusAgentWorking1,
+        SpriteVariant::OctopusAgentWaiting,
+        SpriteVariant::OctopusAgentStopped,
+        SpriteVariant::MiniOctopusLead,
+        SpriteVariant::MiniOctopusWorking,
+        SpriteVariant::MiniOctopusWaiting,
+        SpriteVariant::MiniOctopusStopped,
+    ];
+    let mut palettes = vec![PaletteKey::Queen, PaletteKey::ClaudeLead];
+    for idx in 0..WORKER_PALETTES.len() as u8 {
+        for tone in [
+            PaletteTone::Vibrant,
+            PaletteTone::Muted,
+            PaletteTone::Dimmed,
+        ] {
+            palettes.push(PaletteKey::Worker { index: idx, tone });
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    for p in palettes {
+        for v in all_variants {
+            let id = kitty_image_id(SpriteKey {
+                variant: v,
+                palette: p,
+            });
+            assert!(id >= 100_000);
+            assert!(ids.insert(id), "collision on Kitty image ID {id}");
+        }
+    }
+    for v in [
+        SpriteVariant::OctopusLeadWorking0,
+        SpriteVariant::OctopusLeadWorking1,
+        SpriteVariant::OctopusLeadWaiting,
+        SpriteVariant::OctopusAgentWorking0,
+        SpriteVariant::OctopusAgentWorking1,
+        SpriteVariant::OctopusAgentWaiting,
+        SpriteVariant::OctopusAgentStopped,
+    ] {
+        let rgba = rasterize_sprite_rgba(SpriteKey {
+            variant: v,
+            palette: PaletteKey::ClaudeLead,
+        });
+        assert_eq!((rgba.width, rgba.height), (80, 64));
+        assert!(rgba.rgba.iter().any(|&b| b != 0));
+    }
+
+    // 2. Narrow terminal degradation (< 56 cols down to 1x1) and forced stages never panic or overflow.
+    let snap = claude_snapshot(
+        true,
+        None,
+        &[
+            NodeSpec {
+                id: "cc-1",
+                parent: None,
+                kind: Some("Explore"),
+                description: Some("日本語🐙タスク"),
+                model: Some("claude-sonnet-4-5"),
+                state: WorkerState::Working,
+            },
+            NodeSpec {
+                id: "cc-2",
+                parent: Some("cc-1"),
+                kind: Some("Plan"),
+                description: Some("long-subagent-name-that-abbreviates"),
+                model: Some("claude-opus-4-5"),
+                state: WorkerState::Working,
+            },
+        ],
+        Vec::new(),
+    );
+    for stage in Stage::ALL {
+        let f = layout_with_stage(&snap, 120, 40, Some(stage));
+        assert_frame_geometry(&f);
+        let _ = drawn_buffer(&f);
+    }
+    for width in [1u16, 4, 8, 12, 20, 28, 40, 55, 59, 60, 100] {
+        for height in [1u16, 4, 8, 12, 20, 30] {
+            let f = layout(&snap, width, height);
+            assert_frame_geometry(&f);
+            let _ = drawn_buffer(&f);
+        }
+    }
+
+    // draw_with_gfx(..., true) clears Octopus sprite placement cells cleanly.
+    let wide = layout(&snap, 140, 30);
+    assert!(!wide.graph.sprite_placements.is_empty());
+    let mut term = Terminal::new(TestBackend::new(wide.width, wide.height)).expect("term");
+    term.draw(|tf| draw_with_gfx(tf, &wide, true))
+        .expect("draw_with_gfx");
+    let buf = term.backend().buffer();
+    for sp in &wide.graph.sprite_placements {
+        for r in 0..sp.rows {
+            for c in 0..sp.cols {
+                assert_eq!(buf[(sp.col + c, sp.row + r)].symbol(), " ");
             }
         }
     }

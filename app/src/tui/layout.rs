@@ -14,8 +14,8 @@ use super::frame::{
 use super::graph::{Graph, Stage, sanitize};
 use super::keys::SHORTCUTS;
 use super::swarm_art::{
-    QUEEN_PALETTE, SLEEP_MUTED, STOPPED_COLOR, WORKING_GREEN, is_swarm_session, is_swarm_worker,
-    worker_label, worker_palette,
+    CLAUDE_LEAD_PALETTE, MascotKind, QUEEN_PALETTE, SLEEP_MUTED, STOPPED_COLOR, WORKING_GREEN,
+    active_mascot, is_swarm_worker, octopus_palette, worker_label, worker_palette,
 };
 use super::theme::{self, Family, Role, Theme};
 use crate::observer::Observer;
@@ -299,47 +299,79 @@ fn family_name(f: Family) -> &'static str {
 }
 
 /// One entry per **present** family (agents of the tree and the session's
-/// model), in fixed order. In Antigravity Swarm sessions, shows the swarm
-/// coordinator & worker status legend instead.
+/// model), in fixed order. In Antigravity Swarm or Claude Code Octopus sessions,
+/// shows the mascot lead & agent status legend instead.
 fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
-    if is_swarm_session(i) {
-        let mut working = 0usize;
-        let mut waiting = 0usize;
-        let mut stopped = 0usize;
-        for a in i.tree.agents().filter(|a| is_swarm_worker(a)) {
-            match a.state {
-                AgentState::Running => working += 1,
-                AgentState::Completed => waiting += 1,
-                AgentState::Interrupted => stopped += 1,
-                AgentState::Unknown => {}
+    match active_mascot(i) {
+        Some(MascotKind::Bee) => {
+            let mut working = 0usize;
+            let mut waiting = 0usize;
+            let mut stopped = 0usize;
+            for a in i.tree.agents().filter(|a| is_swarm_worker(a)) {
+                match a.state {
+                    AgentState::Running => working += 1,
+                    AgentState::Completed => waiting += 1,
+                    AgentState::Interrupted => stopped += 1,
+                    AgentState::Unknown => {}
+                }
             }
+            let mut l = LineBuilder::new();
+            l.fixed_colored("♛ coordinator", Role::Session, QUEEN_PALETTE.accent)
+                .fixed("   ")
+                .fixed_colored(
+                    &format!("● {working} working"),
+                    if working > 0 {
+                        Role::Running
+                    } else {
+                        Role::Dim
+                    },
+                    if working > 0 {
+                        WORKING_GREEN
+                    } else {
+                        SLEEP_MUTED
+                    },
+                )
+                .fixed("   ")
+                .fixed_colored(&format!("○ {waiting} waiting"), Role::Dim, SLEEP_MUTED);
+            if stopped > 0 {
+                l.fixed("   ").fixed_colored(
+                    &format!("× {stopped} stopped"),
+                    Role::Error,
+                    STOPPED_COLOR,
+                );
+            }
+            return l.up_to_with_segments(cols);
         }
-        let mut l = LineBuilder::new();
-        l.fixed_colored("♛ coordinator", Role::Session, QUEEN_PALETTE.accent)
-            .fixed("   ")
-            .fixed_colored(
-                &format!("● {working} working"),
-                if working > 0 {
-                    Role::Running
-                } else {
-                    Role::Dim
-                },
-                if working > 0 {
-                    WORKING_GREEN
-                } else {
-                    SLEEP_MUTED
-                },
-            )
-            .fixed("   ")
-            .fixed_colored(&format!("○ {waiting} waiting"), Role::Dim, SLEEP_MUTED);
-        if stopped > 0 {
-            l.fixed("   ").fixed_colored(
-                &format!("× {stopped} stopped"),
-                Role::Error,
-                STOPPED_COLOR,
-            );
+        Some(MascotKind::Octopus) => {
+            let c = i.counts;
+            let mut l = LineBuilder::new();
+            l.fixed_colored("♛ claude", Role::Session, CLAUDE_LEAD_PALETTE.body)
+                .fixed("   ")
+                .fixed_colored(
+                    &format!("● {} working", c.running),
+                    if c.running > 0 {
+                        Role::Running
+                    } else {
+                        Role::Dim
+                    },
+                    if c.running > 0 {
+                        WORKING_GREEN
+                    } else {
+                        SLEEP_MUTED
+                    },
+                )
+                .fixed("   ")
+                .fixed_colored(&format!("✓ {} done", c.completed), Role::Done, SLEEP_MUTED);
+            if c.interrupted > 0 {
+                l.fixed("   ").fixed_colored(
+                    &format!("× {} stopped", c.interrupted),
+                    Role::Error,
+                    STOPPED_COLOR,
+                );
+            }
+            return l.up_to_with_segments(cols);
         }
-        return l.up_to_with_segments(cols);
+        None => {}
     }
     let mut present: Vec<Family> = i
         .tree
@@ -560,19 +592,21 @@ impl Names {
     }
 }
 
-/// Actor of the entry, its model family, and optional Swarm RGB accent color:
+/// Actor of the entry, its model family, and optional mascot RGB accent color:
 /// `session` (or `coordinator` in Swarm mode) for the main session; for a
 /// subagent, its task description / roster name.
 fn actor(
     i: &Snapshot,
     names: &Names,
     origin: &Origin,
-    swarm: bool,
+    mascot: Option<MascotKind>,
 ) -> (String, Family, Option<Color>) {
     match origin {
         Origin::Main => {
-            let label = if swarm { "coordinator" } else { MAIN_ACTOR };
-            let color = swarm.then_some(QUEEN_PALETTE.accent);
+            let (label, color) = match mascot {
+                Some(MascotKind::Bee) => ("coordinator", Some(QUEEN_PALETTE.accent)),
+                Some(MascotKind::Octopus) | None => (MAIN_ACTOR, None),
+            };
             (
                 label.to_owned(),
                 Family::from_model(i.session.model.as_deref()),
@@ -581,8 +615,13 @@ fn actor(
         }
         Origin::Subagent(id) => match i.tree.agent(id) {
             Some(a) => {
-                let color =
-                    (swarm && is_swarm_worker(a)).then(|| worker_palette(&worker_label(a)).accent);
+                let color = match mascot {
+                    Some(MascotKind::Bee) if is_swarm_worker(a) => {
+                        Some(worker_palette(&worker_label(a)).accent)
+                    }
+                    Some(MascotKind::Octopus) => Some(octopus_palette(a).accent),
+                    _ => None,
+                };
                 (
                     names.of_agent(a),
                     Family::from_model(a.model.as_deref()),
@@ -642,9 +681,9 @@ fn log_line(
     columns: Columns,
     e: &LogEntry,
     cols: usize,
-    swarm: bool,
+    mascot: Option<MascotKind>,
 ) -> (String, Vec<Segment>) {
-    let (name, family, color_override) = actor(i, names, &e.origin, swarm);
+    let (name, family, color_override) = actor(i, names, &e.origin, mascot);
     let (body, omitted) = split_omitted(&e.text);
     let (tool, rest) = tool_and_rest(e, body);
     let mut l = LineBuilder::new();
@@ -673,14 +712,14 @@ fn log_lines(i: &Snapshot, cols: usize, height: usize) -> Vec<(String, Vec<Segme
     if i.view.help {
         return help_lines(cols, height);
     }
-    let swarm = is_swarm_session(i);
+    let mascot = active_mascot(i);
     let names = Names::da(&i.tree);
     let window = log_window(i, height).0;
     let mut columns = Columns::default();
     for e in window {
         columns.actor = columns
             .actor
-            .max(width(&actor(i, &names, &e.origin, swarm).0));
+            .max(width(&actor(i, &names, &e.origin, mascot).0));
         let (body, _) = split_omitted(&e.text);
         if let (Some(f), _) = tool_and_rest(e, body) {
             columns.tool = columns.tool.max(width(&f));
@@ -688,7 +727,7 @@ fn log_lines(i: &Snapshot, cols: usize, height: usize) -> Vec<(String, Vec<Segme
     }
     window
         .iter()
-        .map(|e| log_line(i, &names, columns, e, cols, swarm))
+        .map(|e| log_line(i, &names, columns, e, cols, mascot))
         .collect()
 }
 

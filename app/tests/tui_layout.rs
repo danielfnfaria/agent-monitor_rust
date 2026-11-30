@@ -158,7 +158,7 @@ fn empty_state_with_all_agents_completed() {
     assert_eq!(i.counts.completed, 1);
     let q = layout(&i, 100, 30);
     check_geometry(&q);
-    assert!(q.text(Region::Graph).contains("no agents running"));
+    assert!(q.text(Region::Graph).contains("no active agents"));
     assert!(q.text(Region::Footer).contains("done 1"));
 }
 

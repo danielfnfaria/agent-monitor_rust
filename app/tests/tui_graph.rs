@@ -65,7 +65,11 @@ fn snapshot(transcript: &Path) -> Snapshot {
         DEFAULT_LOG_CAP,
     )
     .expect("observer");
-    Snapshot::from_observer(&observer, Theme::default(), View::default(), now(), None)
+    let mut s = Snapshot::from_observer(&observer, Theme::default(), View::default(), now(), None);
+    // `tui_graph` exercises the standard single-pane horizontal tree engine;
+    // Claude Octopus dual-view is covered by `tui_swarm_graph`.
+    s.session.platform = None;
+    s
 }
 
 fn deep_active() -> (TempDir, PathBuf, Snapshot) {
@@ -742,7 +746,7 @@ fn agent_that_completes_leaves_the_tree_within_one_second_and_the_footer_counts_
     };
     println!("4.5: the node left the tree in {:?}", start.elapsed());
     assert!(!after.text(Region::Graph).contains("claude-code-guide"));
-    assert!(after.text(Region::Graph).contains("no agents running"));
+    assert!(after.text(Region::Graph).contains("no active agents"));
     assert!(
         after.text(Region::Footer).contains("done 1"),
         "{}",

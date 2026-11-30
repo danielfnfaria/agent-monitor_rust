@@ -1,10 +1,10 @@
-//! Pixel-art bee sprites and deterministic per-worker color palette for
-//! Antigravity Swarm sessions.
+//! Pixel-art mascot sprites (Antigravity Swarm Bees & Claude Code Octopuses)
+//! and deterministic per-agent color palettes.
 //!
 //! Pure data and const pixel grids (zero I/O, zero per-frame allocations for
-//! sprite rendering). Activated exclusively when observing an Antigravity
-//! session (`SessionPlatform::Antigravity`) that has at least one agent node
-//! with `kind == Some("swarm")`.
+//! sprite rendering). Activated when observing an Antigravity session with at
+//! least one `kind == Some("swarm")` node (Bees) or a Claude Code session with
+//! at least one agent/subagent in the tree (Octopuses).
 
 use super::graph::sanitize;
 use super::layout::{Snapshot, short_id};
@@ -66,6 +66,15 @@ pub const QUEEN_PALETTE: BeePalette = BeePalette {
     body: Color::Rgb(0xF5, 0xB8, 0x2E),
     shade: Color::Rgb(0xC9, 0x7A, 0x16),
     stripe: Color::Rgb(0x3B, 0x22, 0x14),
+};
+
+/// Claude Lead Octopus warm coral-terracotta/amber palette.
+pub const CLAUDE_LEAD_PALETTE: BeePalette = BeePalette {
+    accent: Color::Rgb(0xE8, 0x82, 0x5A),
+    light: Color::Rgb(0xFF, 0xCC, 0xB3),
+    body: Color::Rgb(0xE8, 0x82, 0x5A),
+    shade: Color::Rgb(0xC0, 0x56, 0x36),
+    stripe: Color::Rgb(0x4D, 0x1D, 0x12),
 };
 
 /// Vibrant Swarm board roster palette (blue/indigo, cyan/teal, orange/coral,
@@ -158,11 +167,31 @@ const WING_MUTED_SHADE: Color = Color::Rgb(0x55, 0x5E, 0x6B);
 /// Deep dark pixel for the bee's eye.
 const EYE_DARK: Color = Color::Rgb(0x14, 0x12, 0x1A);
 
+/// Mascot theme active for the current session's dual-view graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MascotKind {
+    Bee,
+    Octopus,
+}
+
+/// Shared contract: selects the active mascot dual-view for `snapshot`:
+/// - Antigravity session with at least one `kind == Some("swarm")` node -> `Bee`
+/// - Claude Code session with at least one agent/subagent in the tree -> `Octopus`
+/// - Otherwise `None` (standard single `main session` view).
+pub fn active_mascot(snapshot: &Snapshot) -> Option<MascotKind> {
+    match snapshot.session.platform {
+        Some(SessionPlatform::Antigravity) if snapshot.tree.agents().any(is_swarm_worker) => {
+            Some(MascotKind::Bee)
+        }
+        Some(SessionPlatform::ClaudeCode) if !snapshot.tree.is_empty() => Some(MascotKind::Octopus),
+        _ => None,
+    }
+}
+
 /// Shared contract: Antigravity Swarm visuals activate ONLY when observing an
 /// Antigravity session that contains at least one swarm worker node.
 pub fn is_swarm_session(snapshot: &Snapshot) -> bool {
-    snapshot.session.platform == Some(SessionPlatform::Antigravity)
-        && snapshot.tree.agents().any(is_swarm_worker)
+    active_mascot(snapshot) == Some(MascotKind::Bee)
 }
 
 /// Identifies a swarm worker node (`meta.kind == Some("swarm")`).
@@ -179,6 +208,32 @@ pub fn worker_label(agent: &AgentView) -> String {
         .map(|d| sanitize(d).trim().to_owned())
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| short_id(agent.id.as_str()))
+}
+
+/// Display title of a Claude Code subagent in Octopus mode: sanitized `kind`,
+/// falling back to `description`, then short agent id when missing or blank.
+pub fn octopus_label(agent: &AgentView) -> String {
+    [agent.kind.as_deref(), agent.description.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(|s| sanitize(s).trim().to_owned())
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| short_id(agent.id.as_str()))
+}
+
+/// Deterministic palette lookup key for a Claude Code subagent.
+pub fn octopus_palette_key(agent: &AgentView) -> &str {
+    agent.id.as_str()
+}
+
+/// Deterministic vibrant palette for a Claude Code subagent.
+pub fn octopus_palette(agent: &AgentView) -> BeePalette {
+    worker_palette(octopus_palette_key(agent))
+}
+
+/// Effective palette for a Claude Code subagent given its lifecycle state.
+pub fn effective_octopus_palette(agent: &AgentView) -> BeePalette {
+    effective_worker_palette(octopus_palette_key(agent), agent.state)
 }
 
 /// Deterministic palette index for a worker roster name (FNV-1a 64-bit).
@@ -313,11 +368,74 @@ const WORKER_STOPPED: PixelGrid = [
     [O, D, S, D, O],
 ];
 
+/// Lead Octopus (busy, tentacles pose 0): 3-prong gold crown + dome + eyes + waving tentacles.
+const OCTOPUS_LEAD_0: PixelGrid = [
+    [O, C, K, C, O],
+    [S, L, B, B, S],
+    [S, E, B, E, S],
+    [B, O, D, O, B],
+];
+
+/// Lead Octopus (busy, tentacles pose 1): 3-prong gold crown + shifted waving tentacles.
+const OCTOPUS_LEAD_1: PixelGrid = [
+    [O, C, K, C, O],
+    [S, L, B, B, S],
+    [S, E, B, E, S],
+    [O, B, O, D, O],
+];
+
+/// Lead Octopus (idle / sleeping: closed eyes, tucked tentacles; `z` at cell (0, 0)).
+const OCTOPUS_LEAD_SLEEP: PixelGrid = [
+    [O, C, K, C, O],
+    [O, L, B, B, S],
+    [S, S, B, S, S],
+    [B, D, B, D, B],
+];
+
+/// Awake agent Octopus (tentacles pose 0).
+const OCTOPUS_AGENT_0: PixelGrid = [
+    [O, L, L, B, O],
+    [S, L, B, B, S],
+    [S, E, B, E, S],
+    [B, O, D, O, B],
+];
+
+/// Awake agent Octopus (tentacles pose 1).
+const OCTOPUS_AGENT_1: PixelGrid = [
+    [O, L, L, B, O],
+    [S, L, B, B, S],
+    [S, E, B, E, S],
+    [O, B, O, D, O],
+];
+
+/// Sleeping / waiting agent Octopus (`z` drawn at cell (0, 0)).
+const OCTOPUS_AGENT_SLEEP: PixelGrid = [
+    [O, L, L, B, O],
+    [O, S, B, B, S],
+    [S, S, B, S, S],
+    [B, D, B, D, B],
+];
+
+/// Stopped / unknown agent Octopus (no `z`, tucked tentacles).
+const OCTOPUS_AGENT_STOPPED: PixelGrid = [
+    [O, L, B, B, O],
+    [S, B, B, B, S],
+    [S, E, B, E, S],
+    [D, O, D, O, D],
+];
+
 /// Which bee variant to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeeKind {
     Queen { busy: bool, tick: u64 },
     Worker { state: AgentState, tick: u64 },
+}
+
+/// Which octopus variant to render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OctopusKind {
+    Lead { busy: bool, tick: u64 },
+    Agent { state: AgentState, tick: u64 },
 }
 
 const fn resolve_pixel(pixel: Pixel, palette: BeePalette, muted_wing: bool) -> Option<Color> {
@@ -437,6 +555,131 @@ pub fn render_bee(
     out
 }
 
+fn render_pixel_grid(
+    grid: &PixelGrid,
+    palette: BeePalette,
+    muted_wing: bool,
+    sleeping: bool,
+) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let mut out = [[SpriteGlyph::BLANK; SPRITE_WIDTH]; SPRITE_HEIGHT];
+    let mut row = 0;
+    while row < SPRITE_HEIGHT {
+        let mut col = 0;
+        while col < SPRITE_WIDTH {
+            let top = resolve_pixel(grid[row * 2][col], palette, muted_wing);
+            let bottom = resolve_pixel(grid[row * 2 + 1][col], palette, muted_wing);
+            out[row][col] = half_block(top, bottom);
+            col += 1;
+        }
+        row += 1;
+    }
+
+    if sleeping {
+        // Floating `z` sleeping mark above the head (top-left cell).
+        out[0][0] = SpriteGlyph {
+            ch: 'z',
+            fg: Some(SLEEP_MUTED),
+            bg: None,
+        };
+    }
+
+    out
+}
+
+/// Renders a full 5x2 half-block pixel-art octopus sprite onto a stack-allocated
+/// matrix (zero heap allocations).
+pub fn render_octopus(
+    kind: OctopusKind,
+    palette: BeePalette,
+) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let (grid, sleeping) = match kind {
+        OctopusKind::Lead { busy, tick } => {
+            if busy {
+                let g = if tick % 2 == 0 {
+                    &OCTOPUS_LEAD_0
+                } else {
+                    &OCTOPUS_LEAD_1
+                };
+                (g, false)
+            } else {
+                (&OCTOPUS_LEAD_SLEEP, true)
+            }
+        }
+        OctopusKind::Agent { state, tick } => match state {
+            AgentState::Running => {
+                let g = if tick % 2 == 0 {
+                    &OCTOPUS_AGENT_0
+                } else {
+                    &OCTOPUS_AGENT_1
+                };
+                (g, false)
+            }
+            AgentState::Completed => (&OCTOPUS_AGENT_SLEEP, true),
+            AgentState::Interrupted | AgentState::Unknown => (&OCTOPUS_AGENT_STOPPED, false),
+        },
+    };
+    render_pixel_grid(grid, palette, false, sleeping)
+}
+
+/// Compact 2-cell half-block micro-octopus for degraded 3-line cards.
+pub fn render_mini_octopus(
+    kind: OctopusKind,
+    palette: BeePalette,
+) -> [SpriteGlyph; MINI_BEE_WIDTH] {
+    match kind {
+        OctopusKind::Lead { .. } => [
+            SpriteGlyph {
+                ch: '▀',
+                fg: Some(CROWN_BRIGHT),
+                bg: Some(palette.body),
+            },
+            SpriteGlyph {
+                ch: '▀',
+                fg: Some(CROWN_BRIGHT),
+                bg: Some(palette.shade),
+            },
+        ],
+        OctopusKind::Agent { state, .. } => match state {
+            AgentState::Running => [
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.light),
+                    bg: Some(palette.body),
+                },
+                SpriteGlyph {
+                    ch: '▄',
+                    fg: Some(palette.shade),
+                    bg: Some(palette.body),
+                },
+            ],
+            AgentState::Completed => [
+                SpriteGlyph {
+                    ch: 'z',
+                    fg: Some(SLEEP_MUTED),
+                    bg: None,
+                },
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.body),
+                    bg: Some(palette.shade),
+                },
+            ],
+            AgentState::Interrupted | AgentState::Unknown => [
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.body),
+                    bg: Some(palette.stripe),
+                },
+                SpriteGlyph {
+                    ch: '▄',
+                    fg: Some(palette.stripe),
+                    bg: None,
+                },
+            ],
+        },
+    }
+}
+
 /// Compact 2-cell half-block micro-bee for degraded 3-line cards.
 pub fn render_mini_bee(kind: BeeKind, palette: BeePalette) -> [SpriteGlyph; MINI_BEE_WIDTH] {
     match kind {
@@ -532,7 +775,7 @@ const CLOUD_WING_1: [u8; 4] = [0xE2, 0xEE, 0xFF, 0xE2];
 const CLOUD_WING_2: [u8; 4] = [0xB8, 0xD0, 0xF0, 0xD0];
 const CLOUD_WING_3: [u8; 4] = [0x8D, 0xA8, 0xCC, 0xBC];
 
-/// Specific bee animation/pose variant for HD terminal graphics.
+/// Specific mascot animation/pose variant for HD terminal graphics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpriteVariant {
     QueenWorking0,
@@ -546,10 +789,21 @@ pub enum SpriteVariant {
     MiniWorkerWorking,
     MiniWorkerWaiting,
     MiniWorkerStopped,
+    OctopusLeadWorking0,
+    OctopusLeadWorking1,
+    OctopusLeadWaiting,
+    OctopusAgentWorking0,
+    OctopusAgentWorking1,
+    OctopusAgentWaiting,
+    OctopusAgentStopped,
+    MiniOctopusLead,
+    MiniOctopusWorking,
+    MiniOctopusWaiting,
+    MiniOctopusStopped,
 }
 
 impl SpriteVariant {
-    /// Stable slot index (`0..11`) used to derive collision-free Kitty image IDs.
+    /// Stable slot index (`0..22`) used to derive collision-free Kitty image IDs.
     pub const fn slot_index(self) -> u32 {
         match self {
             Self::QueenWorking0 => 0,
@@ -563,6 +817,17 @@ impl SpriteVariant {
             Self::MiniWorkerWorking => 8,
             Self::MiniWorkerWaiting => 9,
             Self::MiniWorkerStopped => 10,
+            Self::OctopusLeadWorking0 => 11,
+            Self::OctopusLeadWorking1 => 12,
+            Self::OctopusLeadWaiting => 13,
+            Self::OctopusAgentWorking0 => 14,
+            Self::OctopusAgentWorking1 => 15,
+            Self::OctopusAgentWaiting => 16,
+            Self::OctopusAgentStopped => 17,
+            Self::MiniOctopusLead => 18,
+            Self::MiniOctopusWorking => 19,
+            Self::MiniOctopusWaiting => 20,
+            Self::MiniOctopusStopped => 21,
         }
     }
 
@@ -573,6 +838,10 @@ impl SpriteVariant {
                 | Self::MiniWorkerWorking
                 | Self::MiniWorkerWaiting
                 | Self::MiniWorkerStopped
+                | Self::MiniOctopusLead
+                | Self::MiniOctopusWorking
+                | Self::MiniOctopusWaiting
+                | Self::MiniOctopusStopped
         )
     }
 }
@@ -607,6 +876,7 @@ impl PaletteTone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaletteKey {
     Queen,
+    ClaudeLead,
     Worker { index: u8, tone: PaletteTone },
 }
 
@@ -618,11 +888,12 @@ impl PaletteKey {
         }
     }
 
-    /// Stable palette index (`0..=24`) used to derive collision-free Kitty image IDs.
+    /// Stable palette index (`0..=25`) used to derive collision-free Kitty image IDs.
     pub const fn slot_index(self) -> u32 {
         match self {
             Self::Queen => 0,
-            Self::Worker { index, tone } => 1 + (index as u32) * 3 + tone.slot_offset(),
+            Self::ClaudeLead => 1,
+            Self::Worker { index, tone } => 2 + (index as u32) * 3 + tone.slot_offset(),
         }
     }
 
@@ -630,6 +901,7 @@ impl PaletteKey {
     pub const fn resolve(self) -> BeePalette {
         match self {
             Self::Queen => QUEEN_PALETTE,
+            Self::ClaudeLead => CLAUDE_LEAD_PALETTE,
             Self::Worker { index, tone } => {
                 let base = WORKER_PALETTES[(index as usize) % WORKER_PALETTES.len()];
                 match tone {
@@ -967,6 +1239,161 @@ mod hd_grids {
         [O, S, D, D, S, S, O, O],
         [O, O, S, O, S, O, O, O],
     ];
+
+    /// Chubby Octopus head (`x=4..16, y=3..10`) + 5 curled tentacles (`y=11..15, x=2..18`).
+    const fn base_octopus_grid(pose1: bool) -> HdGrid {
+        let head: [[HdPx; HD_LOGICAL_WIDTH]; 11] = [
+            [O; HD_LOGICAL_WIDTH],
+            [O; HD_LOGICAL_WIDTH],
+            [O; HD_LOGICAL_WIDTH],
+            [O, O, O, O, O, O, O, S, S, S, S, S, S, S, O, O, O, O, O, O],
+            [O, O, O, O, O, S, S, L, L, L, B, B, B, B, S, S, O, O, O, O],
+            [O, O, O, O, S, L, L, L, B, B, B, B, B, B, B, D, S, O, O, O],
+            [O, O, O, O, S, L, L, B, B, B, B, B, B, B, B, D, S, O, O, O],
+            [O, O, O, O, S, L, G, E, B, B, B, B, B, G, E, D, S, O, O, O],
+            [O, O, O, O, S, B, E, E, B, B, B, B, B, E, E, D, S, O, O, O],
+            [O, O, O, O, S, R, R, B, B, B, B, B, B, D, R, R, S, O, O, O],
+            [O, O, O, O, O, S, B, B, D, D, D, D, D, D, D, S, O, O, O, O],
+        ];
+        let tentacles: [[HdPx; HD_LOGICAL_WIDTH]; 5] = if !pose1 {
+            [
+                [O, O, O, S, B, B, S, B, D, S, B, D, S, B, D, S, B, S, O, O],
+                [O, O, S, L, B, S, O, S, D, S, B, D, S, D, S, B, L, S, O, O],
+                [O, O, S, B, S, O, S, L, D, S, L, D, S, D, L, S, B, S, O, O],
+                [O, O, O, S, O, O, S, B, S, O, S, B, S, O, S, B, S, O, O, O],
+                [O, O, O, O, O, O, O, S, O, O, O, S, O, O, O, S, O, O, O, O],
+            ]
+        } else {
+            [
+                [O, O, S, L, B, S, O, B, D, S, B, D, S, B, D, O, S, B, L, S],
+                [O, O, S, B, S, O, S, D, S, O, B, D, O, S, D, S, O, S, B, S],
+                [O, O, O, S, O, O, S, B, L, S, B, L, S, L, B, S, O, O, S, O],
+                [O, O, O, O, O, O, O, S, B, S, S, B, S, B, S, O, O, O, O, O],
+                [O, O, O, O, O, O, O, O, S, O, O, S, O, S, O, O, O, O, O, O],
+            ]
+        };
+        [
+            head[0],
+            head[1],
+            head[2],
+            head[3],
+            head[4],
+            head[5],
+            head[6],
+            head[7],
+            head[8],
+            head[9],
+            head[10],
+            tentacles[0],
+            tentacles[1],
+            tentacles[2],
+            tentacles[3],
+            tentacles[4],
+        ]
+    }
+
+    const fn overlay_octopus_crown(mut g: HdGrid) -> HdGrid {
+        g[0][8] = C;
+        g[0][10] = C;
+        g[0][12] = C;
+        g[1][8] = C;
+        g[1][9] = K;
+        g[1][10] = J;
+        g[1][11] = K;
+        g[1][12] = C;
+        g[2][8] = K;
+        g[2][9] = K;
+        g[2][10] = K;
+        g[2][11] = K;
+        g[2][12] = K;
+        g
+    }
+
+    const fn overlay_octopus_sleeping(mut g: HdGrid, with_z: bool) -> HdGrid {
+        // Closed `-` horizontal eyes (2x1 dark).
+        g[7][6] = L;
+        g[7][7] = B;
+        g[8][6] = E;
+        g[8][7] = E;
+        g[7][13] = B;
+        g[7][14] = B;
+        g[8][13] = E;
+        g[8][14] = E;
+        // Tucked compact tentacles.
+        g[11] = [O, O, O, O, S, B, B, S, B, D, S, B, D, S, B, S, O, O, O, O];
+        g[12] = [O, O, O, O, S, L, S, S, L, D, S, D, L, S, B, S, O, O, O, O];
+        g[13] = [O, O, O, O, O, S, O, O, S, S, O, S, S, O, S, O, O, O, O, O];
+        g[14] = [O; HD_LOGICAL_WIDTH];
+        g[15] = [O; HD_LOGICAL_WIDTH];
+        if with_z {
+            g[0][0] = Z;
+            g[0][1] = Z;
+            g[0][2] = Z;
+            g[1][2] = Z;
+            g[2][1] = Z;
+            g[3][0] = Z;
+            g[3][1] = Z;
+            g[3][2] = Z;
+        }
+        g
+    }
+
+    pub(super) const HD_OCTOPUS_LEAD_WORKING_0: HdGrid =
+        overlay_octopus_crown(base_octopus_grid(false));
+    pub(super) const HD_OCTOPUS_LEAD_WORKING_1: HdGrid =
+        overlay_octopus_crown(base_octopus_grid(true));
+    pub(super) const HD_OCTOPUS_LEAD_WAITING: HdGrid =
+        overlay_octopus_sleeping(overlay_octopus_crown(base_octopus_grid(false)), true);
+    pub(super) const HD_OCTOPUS_AGENT_WORKING_0: HdGrid = base_octopus_grid(false);
+    pub(super) const HD_OCTOPUS_AGENT_WORKING_1: HdGrid = base_octopus_grid(true);
+    pub(super) const HD_OCTOPUS_AGENT_WAITING: HdGrid =
+        overlay_octopus_sleeping(base_octopus_grid(false), true);
+    pub(super) const HD_OCTOPUS_AGENT_STOPPED: HdGrid =
+        overlay_octopus_sleeping(base_octopus_grid(false), false);
+
+    pub(super) const HD_MINI_OCTOPUS_LEAD: MiniHdGrid = [
+        [O, O, C, O, C, O, C, O],
+        [O, O, K, K, J, K, K, O],
+        [O, O, S, L, L, B, S, O],
+        [O, S, L, G, B, E, D, S],
+        [O, S, R, B, B, B, R, S],
+        [O, O, S, B, D, D, S, O],
+        [O, S, L, S, B, S, L, S],
+        [O, S, O, S, O, S, O, O],
+    ];
+
+    pub(super) const HD_MINI_OCTOPUS_WORKING: MiniHdGrid = [
+        [O, O, O, O, O, O, O, O],
+        [O, O, S, L, L, B, S, O],
+        [O, S, L, L, B, B, D, S],
+        [O, S, L, G, B, E, D, S],
+        [O, S, R, B, B, B, R, S],
+        [O, O, S, B, D, D, S, O],
+        [O, S, L, S, B, S, L, S],
+        [O, S, O, S, O, S, O, O],
+    ];
+
+    pub(super) const HD_MINI_OCTOPUS_WAITING: MiniHdGrid = [
+        [Z, Z, Z, O, O, O, O, O],
+        [O, Z, O, S, L, B, S, O],
+        [Z, Z, Z, L, B, B, D, S],
+        [O, S, L, E, B, E, D, S],
+        [O, S, R, B, B, B, R, S],
+        [O, O, S, B, D, D, S, O],
+        [O, O, S, L, S, L, S, O],
+        [O, O, O, S, O, S, O, O],
+    ];
+
+    pub(super) const HD_MINI_OCTOPUS_STOPPED: MiniHdGrid = [
+        [O, O, O, O, O, O, O, O],
+        [O, O, O, S, L, B, S, O],
+        [O, O, S, L, B, B, D, S],
+        [O, S, L, E, B, E, D, S],
+        [O, S, R, B, B, B, R, S],
+        [O, O, S, B, D, D, S, O],
+        [O, O, S, L, S, L, S, O],
+        [O, O, O, S, O, S, O, O],
+    ];
 }
 
 fn upscale_nearest<const W: usize, const H: usize>(
@@ -1042,6 +1469,39 @@ pub fn rasterize_sprite_rgba(key: SpriteKey) -> RasterizedSprite {
         }
         SpriteVariant::MiniWorkerStopped => {
             upscale_nearest(&hd_grids::HD_MINI_WORKER_STOPPED, palette, muted_wing)
+        }
+        SpriteVariant::OctopusLeadWorking0 => {
+            upscale_nearest(&hd_grids::HD_OCTOPUS_LEAD_WORKING_0, palette, false)
+        }
+        SpriteVariant::OctopusLeadWorking1 => {
+            upscale_nearest(&hd_grids::HD_OCTOPUS_LEAD_WORKING_1, palette, false)
+        }
+        SpriteVariant::OctopusLeadWaiting => {
+            upscale_nearest(&hd_grids::HD_OCTOPUS_LEAD_WAITING, palette, false)
+        }
+        SpriteVariant::OctopusAgentWorking0 => {
+            upscale_nearest(&hd_grids::HD_OCTOPUS_AGENT_WORKING_0, palette, false)
+        }
+        SpriteVariant::OctopusAgentWorking1 => {
+            upscale_nearest(&hd_grids::HD_OCTOPUS_AGENT_WORKING_1, palette, false)
+        }
+        SpriteVariant::OctopusAgentWaiting => {
+            upscale_nearest(&hd_grids::HD_OCTOPUS_AGENT_WAITING, palette, false)
+        }
+        SpriteVariant::OctopusAgentStopped => {
+            upscale_nearest(&hd_grids::HD_OCTOPUS_AGENT_STOPPED, palette, false)
+        }
+        SpriteVariant::MiniOctopusLead => {
+            upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_LEAD, palette, false)
+        }
+        SpriteVariant::MiniOctopusWorking => {
+            upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_WORKING, palette, false)
+        }
+        SpriteVariant::MiniOctopusWaiting => {
+            upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_WAITING, palette, false)
+        }
+        SpriteVariant::MiniOctopusStopped => {
+            upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_STOPPED, palette, false)
         }
     }
 }
@@ -1227,6 +1687,17 @@ mod tests {
             SpriteVariant::MiniWorkerWorking,
             SpriteVariant::MiniWorkerWaiting,
             SpriteVariant::MiniWorkerStopped,
+            SpriteVariant::OctopusLeadWorking0,
+            SpriteVariant::OctopusLeadWorking1,
+            SpriteVariant::OctopusLeadWaiting,
+            SpriteVariant::OctopusAgentWorking0,
+            SpriteVariant::OctopusAgentWorking1,
+            SpriteVariant::OctopusAgentWaiting,
+            SpriteVariant::OctopusAgentStopped,
+            SpriteVariant::MiniOctopusLead,
+            SpriteVariant::MiniOctopusWorking,
+            SpriteVariant::MiniOctopusWaiting,
+            SpriteVariant::MiniOctopusStopped,
         ];
         for idx in 0..WORKER_PALETTES.len() as u8 {
             for tone in [
@@ -1236,14 +1707,82 @@ mod tests {
             ] {
                 let p = PaletteKey::Worker { index: idx, tone };
                 for v in variants {
-                    let id = p.slot_index() * 16 + v.slot_index();
+                    let id = p.slot_index() * 32 + v.slot_index();
                     assert!(seen.insert(id), "duplicate slot id {id}");
                 }
             }
         }
-        for v in variants {
-            let id = PaletteKey::Queen.slot_index() * 16 + v.slot_index();
-            assert!(seen.insert(id), "duplicate queen slot id {id}");
+        for p in [PaletteKey::Queen, PaletteKey::ClaudeLead] {
+            for v in variants {
+                let id = p.slot_index() * 32 + v.slot_index();
+                assert!(seen.insert(id), "duplicate lead slot id {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn hd_and_halfblock_octopus_sprites_render_crown_tentacles_and_z() {
+        let lead_hb = render_octopus(
+            OctopusKind::Lead {
+                busy: true,
+                tick: 0,
+            },
+            CLAUDE_LEAD_PALETTE,
+        );
+        assert_eq!(lead_hb[0][1].fg, Some(CROWN_BRIGHT));
+        assert_eq!(lead_hb[0][3].fg, Some(CROWN_BRIGHT));
+        let lead_hb1 = render_octopus(
+            OctopusKind::Lead {
+                busy: true,
+                tick: 1,
+            },
+            CLAUDE_LEAD_PALETTE,
+        );
+        assert_ne!(lead_hb, lead_hb1, "tentacles should wiggle across ticks");
+
+        let idle_hb = render_octopus(
+            OctopusKind::Lead {
+                busy: false,
+                tick: 0,
+            },
+            CLAUDE_LEAD_PALETTE,
+        );
+        assert_eq!(idle_hb[0][0].ch, 'z');
+        assert_eq!(idle_hb[0][0].fg, Some(SLEEP_MUTED));
+
+        let o0 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::OctopusLeadWorking0,
+            palette: PaletteKey::ClaudeLead,
+        });
+        let o1 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::OctopusLeadWorking1,
+            palette: PaletteKey::ClaudeLead,
+        });
+        let ow = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::OctopusLeadWaiting,
+            palette: PaletteKey::ClaudeLead,
+        });
+        assert_eq!((o0.width, o0.height), (80, 64));
+        assert_ne!(o0.rgba, o1.rgba);
+        assert_eq!(hd_pixel_at(&o0, 10, 1), CROWN_RUBY_RGBA);
+        assert_eq!(hd_pixel_at(&o0, 6, 7), EYE_GLINT_RGBA);
+        assert_eq!(hd_pixel_at(&o0, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(hd_pixel_at(&ow, 0, 0), color_to_rgba(SLEEP_MUTED, 0xFF));
+        assert_eq!(hd_pixel_at(&ow, 6, 8), color_to_rgba(EYE_DARK, 0xFF));
+        assert_eq!(hd_pixel_at(&ow, 5, 9), BLUSH_RGBA);
+
+        for variant in [
+            SpriteVariant::MiniOctopusLead,
+            SpriteVariant::MiniOctopusWorking,
+            SpriteVariant::MiniOctopusWaiting,
+            SpriteVariant::MiniOctopusStopped,
+        ] {
+            let mini = rasterize_sprite_rgba(SpriteKey {
+                variant,
+                palette: PaletteKey::ClaudeLead,
+            });
+            assert_eq!((mini.width, mini.height), (32, 32));
+            assert!(mini.rgba.iter().any(|&b| b != 0));
         }
     }
 }
