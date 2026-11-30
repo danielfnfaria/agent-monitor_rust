@@ -331,11 +331,16 @@ fn coordinator_queen_bee_renders_crown_half_blocks_and_session_info() {
     let root_lines = root_text(&frame);
     let joined = root_lines.join("\n");
 
-    // Coordinator title + crown badge, model, effort graphic, and working indicator.
+    // Coordinator title + crown badge + busy glyph, model, effort graphic (no redundant 3rd status line).
+    assert_eq!(root_lines.len(), 4, "coordinator must be 4 rows:\n{joined}");
     assert!(root_lines[0].contains("coordinator ♛"), "{joined}");
+    assert!(root_lines[0].contains('⠋'), "{joined}");
+    assert!(joined.contains("model:"), "{joined}");
     assert!(joined.contains("gem-4-neon"), "{joined}");
+    assert!(joined.contains("effort:"), "{joined}");
     assert!(joined.contains("▮▮▮▯▯ high"), "{joined}");
-    assert!(joined.contains("● working"), "{joined}");
+    assert!(!joined.contains("● working"), "{joined}");
+    assert!(!joined.contains("○ waiting"), "{joined}");
     // Pixel-art half-block bee silhouette present inside the coordinator card.
     assert!(
         joined.contains('▀') && joined.contains('▄') && joined.contains('█'),
@@ -369,11 +374,14 @@ fn coordinator_queen_bee_renders_crown_half_blocks_and_session_info() {
         "queen bee half-block dual fg/bg pixel cell missing"
     );
 
-    // Idle coordinator shows `○ waiting` instead of `● working`.
+    // Idle coordinator shows `○` in the top border instead of a redundant body status line.
     let mut idle_snap = snap;
     idle_snap.session.busy = false;
-    let idle_root = root_text(&layout(&idle_snap, 140, 45)).join("\n");
-    assert!(idle_root.contains("○ waiting"), "{idle_root}");
+    let idle_lines = root_text(&layout(&idle_snap, 140, 45));
+    let idle_root = idle_lines.join("\n");
+    assert_eq!(idle_lines.len(), 4, "{idle_root}");
+    assert!(idle_lines[0].contains("coordinator ♛ ○"), "{idle_root}");
+    assert!(!idle_root.contains("○ waiting"), "{idle_root}");
 }
 
 #[test]
@@ -410,11 +418,20 @@ fn alive_worker_bees_display_lifecycle_states_and_per_worker_colors_while_killed
             .expect(id)
     };
 
-    // 1. Running worker (`discovery-dev`): awake bee, solid border, green `● working`, vibrant border+label.
+    // 1. Running worker (`discovery-dev`): awake bee, solid border, `●` in title + `model:` / `status: working`, vibrant border+label.
     let running = by_id("w-discovery");
-    let running_txt = node_text(&frame, running).join("\n");
-    assert!(running_txt.contains("discovery-dev"), "{running_txt}");
-    assert!(running_txt.contains("● working"), "{running_txt}");
+    let running_lines = node_text(&frame, running);
+    let running_txt = running_lines.join("\n");
+    assert!(
+        running_lines[0].contains("discovery-dev ●"),
+        "{running_txt}"
+    );
+    assert!(running_lines[1].contains("model:"), "{running_txt}");
+    assert!(running_lines[1].contains("gem-4-neon"), "{running_txt}");
+    assert!(
+        running_lines[2].contains("status: working"),
+        "{running_txt}"
+    );
     assert!(running_txt.contains('▀') && running_txt.contains('█'));
     assert!(!running_txt.contains(" z "));
     assert_eq!(
@@ -422,12 +439,16 @@ fn alive_worker_bees_display_lifecycle_states_and_per_worker_colors_while_killed
         worker_palette("discovery-dev").accent
     );
 
-    // 2. Waiting worker (`cli-dev`, Completed): sleeping `z` mark above head, `○ waiting`, vibrant border color.
+    // 2. Waiting worker (`cli-dev`, Completed): sleeping `z` mark above head, `○` in title + `status: waiting`, vibrant border color.
     let waiting = by_id("w-cli-dev");
     let waiting_lines = node_text(&frame, waiting);
     let waiting_txt = waiting_lines.join("\n");
-    assert!(waiting_txt.contains("cli-dev"), "{waiting_txt}");
-    assert!(waiting_txt.contains("○ waiting"), "{waiting_txt}");
+    assert!(waiting_lines[0].contains("cli-dev ○"), "{waiting_txt}");
+    assert!(waiting_lines[1].contains("model:"), "{waiting_txt}");
+    assert!(
+        waiting_lines[2].contains("status: waiting"),
+        "{waiting_txt}"
+    );
     assert!(
         waiting_lines[1].contains('z'),
         "sleeping worker must show `z` above bee head:\n{waiting_txt}"
@@ -437,11 +458,16 @@ fn alive_worker_bees_display_lifecycle_states_and_per_worker_colors_while_killed
         worker_palette("cli-dev").accent
     );
 
-    // 3. Unknown worker (`scout`): muted bee + `? unknown`.
+    // 3. Unknown worker (`scout`, no model): muted bee, `?` in title, `role:   swarm`, `status: unknown`.
     let unknown = by_id("w-unknown");
-    let unknown_txt = node_text(&frame, unknown).join("\n");
-    assert!(unknown_txt.contains("scout"), "{unknown_txt}");
-    assert!(unknown_txt.contains("? unknown"), "{unknown_txt}");
+    let unknown_lines = node_text(&frame, unknown);
+    let unknown_txt = unknown_lines.join("\n");
+    assert!(unknown_lines[0].contains("scout ?"), "{unknown_txt}");
+    assert!(unknown_lines[1].contains("role:   swarm"), "{unknown_txt}");
+    assert!(
+        unknown_lines[2].contains("status: unknown"),
+        "{unknown_txt}"
+    );
     assert_eq!(
         buf[(unknown.area.x, unknown.area.y)].fg,
         effective_worker_palette("scout", domain::AgentState::Unknown).accent
@@ -798,7 +824,7 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
         assert_eq!(buf[(div_x, graph_block.area.y + r)].symbol(), "│");
     }
     assert_eq!(
-        buf[(graph_block.area.x, graph_block.area.y)].fg,
+        buf[(graph_block.area.x, root_area.y)].fg,
         Theme::default().color(Role::Session)
     );
 
@@ -844,8 +870,12 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     let monitor = node_by_id(SWARM_IDS[2]);
     let monitor_lines = node_text(&frame, monitor);
     let monitor_txt = monitor_lines.join("\n");
-    assert!(monitor_txt.contains("monitor"), "{monitor_txt}");
-    assert!(monitor_txt.contains("○ waiting"), "{monitor_txt}");
+    assert!(monitor_lines[0].contains("monitor ○"), "{monitor_txt}");
+    assert!(monitor_lines[1].contains("model:"), "{monitor_txt}");
+    assert!(
+        monitor_lines[2].contains("status: waiting"),
+        "{monitor_txt}"
+    );
     assert!(
         monitor_lines[1].contains('z'),
         "waiting worker should display sleeping `z`:\n{monitor_txt}"
@@ -854,17 +884,19 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     assert_eq!(monitor_fg, worker_palette("monitor").accent);
 
     let dev = node_by_id(SWARM_IDS[3]);
-    let dev_txt = node_text(&frame, dev).join("\n");
-    assert!(dev_txt.contains("discovery-dev"), "{dev_txt}");
-    assert!(dev_txt.contains("● working"), "{dev_txt}");
+    let dev_lines = node_text(&frame, dev);
+    let dev_txt = dev_lines.join("\n");
+    assert!(dev_lines[0].contains("discovery-dev ●"), "{dev_txt}");
+    assert!(dev_lines[2].contains("status: working"), "{dev_txt}");
     assert!(!dev_txt.contains(" z "));
     let dev_fg = buf[(dev.area.x, dev.area.y)].fg;
     assert_eq!(dev_fg, worker_palette("discovery-dev").accent);
 
     let helper = node_by_id(SWARM_IDS[4]);
-    let helper_txt = node_text(&frame, helper).join("\n");
-    assert!(helper_txt.contains("helper-auditor"), "{helper_txt}");
-    assert!(helper_txt.contains("● working"), "{helper_txt}");
+    let helper_lines = node_text(&frame, helper);
+    let helper_txt = helper_lines.join("\n");
+    assert!(helper_lines[0].contains("helper-auditor ●"), "{helper_txt}");
+    assert!(helper_lines[2].contains("status: working"), "{helper_txt}");
     let helper_fg = buf[(helper.area.x, helper.area.y)].fg;
     assert_eq!(helper_fg, worker_palette("helper-auditor").accent);
 
@@ -918,22 +950,23 @@ fn dual_view_renders_compact_session_card_left_and_swarm_right_when_no_regular_s
         .expect("straight vertical divider between Left and Right panes");
 
     // Left pane is compact (<= 28 cols + 1 padding), uses Session magenta border,
-    // and omits `(no agents running)` since Swarm is running on the right.
+    // aligns vertically with `coordinator ♛`, and omits `(no agents running)`.
     let left_pane_width = div_col - graph_block.area.x - 1;
     assert!(
         (22..=28).contains(&left_pane_width),
         "compact left pane width should be 22..=28, got {left_pane_width}"
     );
     assert_eq!(
-        buf[(graph_block.area.x, graph_block.area.y)].fg,
+        buf[(graph_block.area.x, coord_root.y)].fg,
         Theme::default().color(Role::Session)
     );
     assert_eq!(
-        buf[(div_col, graph_block.area.y)].fg,
+        buf[(div_col, coord_root.y)].fg,
         Theme::default().color(Role::Dim)
     );
 
-    let left_text: String = (0..4)
+    let coord_rel_y = (coord_root.y - graph_block.area.y) as usize;
+    let left_text: String = (coord_rel_y..coord_rel_y + coord_root.height as usize)
         .map(|r| slice_cells(&graph_block.lines[r], 0, left_pane_width as usize))
         .collect::<Vec<_>>()
         .join("\n");
@@ -1038,9 +1071,10 @@ fn dual_view_renders_regular_non_swarm_subagents_on_left_and_swarm_on_right() {
     // Left text has regular subagent descriptions; Right text has swarm bee card.
     assert!(node_text(&frame, reg1).join("\n").contains("scan codebase"));
     assert!(node_text(&frame, reg2).join("\n").contains("draft design"));
-    let sw1_txt = node_text(&frame, sw1).join("\n");
-    assert!(sw1_txt.contains("swarm-worker"), "{sw1_txt}");
-    assert!(sw1_txt.contains("● working"), "{sw1_txt}");
+    let sw1_lines = node_text(&frame, sw1);
+    let sw1_txt = sw1_lines.join("\n");
+    assert!(sw1_lines[0].contains("swarm-worker ●"), "{sw1_txt}");
+    assert!(sw1_lines[2].contains("status: working"), "{sw1_txt}");
     assert_eq!(
         buf[(sw1.area.x, sw1.area.y)].fg,
         worker_palette("swarm-worker").accent
@@ -1129,9 +1163,10 @@ fn killed_swarm_worker_excluded_unless_passthrough_for_alive_child() {
         .expect("alive child");
     assert_eq!(alive_child.shape, Shape::Active);
     assert_eq!(alive_child.column, 2);
-    let child_txt = node_text(&frame, alive_child).join("\n");
-    assert!(child_txt.contains("alive-helper"), "{child_txt}");
-    assert!(child_txt.contains("● working"), "{child_txt}");
+    let child_lines = node_text(&frame, alive_child);
+    let child_txt = child_lines.join("\n");
+    assert!(child_lines[0].contains("alive-helper ●"), "{child_txt}");
+    assert!(child_lines[2].contains("status: working"), "{child_txt}");
 
     // Legend and footer count both killed workers (`dead-leaf` and `dead-lead`).
     let legend = frame.text(Region::Legend);
@@ -1256,4 +1291,140 @@ fn dual_view_degrades_gracefully_at_narrow_and_boundary_widths() {
     assert!(wg.contains("main session"), "{wg}");
     assert!(wg.contains("│"), "{wg}");
     assert!(wg.contains("coordinator ♛"), "{wg}");
+}
+
+#[test]
+fn single_worker_aligns_main_session_coordinator_divider_and_worker_to_4_rows() {
+    let snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        false,
+        None,
+        &[NodeSpec {
+            id: "w-monitor",
+            parent: None,
+            kind: Some("swarm"),
+            description: Some("monitor"),
+            model: Some("gemini-4-hydrogen-high"),
+            state: WorkerState::Waiting,
+        }],
+        Vec::new(),
+    );
+
+    let frame = layout(&snap, 140, 30);
+    assert_frame_geometry(&frame);
+
+    let graph_block = frame.block(Region::Graph).expect("graph");
+    let coord_root = frame.graph.root.expect("coordinator root");
+    let monitor = &frame.graph.nodes[0];
+    let buf = drawn_buffer(&frame);
+
+    // Exact 4-row alignment across main session, coordinator ♛, and single worker (`monitor`).
+    assert_eq!(graph_block.area.height, 4);
+    assert_eq!(coord_root.y, graph_block.area.y);
+    assert_eq!(coord_root.height, 4);
+    assert_eq!(monitor.area.y, graph_block.area.y);
+    assert_eq!(monitor.area.height, 4);
+    assert_eq!(buf[(graph_block.area.x, graph_block.area.y)].symbol(), "╭");
+    assert_eq!(
+        buf[(graph_block.area.x, graph_block.area.y + 3)].symbol(),
+        "╰"
+    );
+
+    // Straight horizontal connector at the shared center row (`y + 1`).
+    let (ax, ay) = monitor.arrow;
+    assert_eq!(ay, graph_block.area.y + 1);
+    assert_eq!(buf[(ax, ay)].symbol(), "▶");
+    assert_eq!(buf[(ax - 1, ay)].symbol(), "┈");
+    assert_eq!(buf[(ax - 2, ay)].symbol(), "┈");
+    assert_eq!(buf[(ax - 3, ay)].symbol(), "•");
+
+    // Coordinator mirrors `main session`'s 2 content lines (`model:` and `effort:`) with no 3rd status line.
+    let coord_lines = root_text(&frame);
+    let coord_joined = coord_lines.join("\n");
+    assert_eq!(coord_lines.len(), 4, "{coord_joined}");
+    assert!(coord_lines[0].contains("coordinator ♛ ○"), "{coord_joined}");
+    assert!(coord_lines[1].contains("model:"), "{coord_joined}");
+    assert!(coord_lines[1].contains("gem-4-neon"), "{coord_joined}");
+    assert!(coord_lines[2].contains("effort:"), "{coord_joined}");
+    assert!(coord_lines[2].contains("▮▮▮▯▯ high"), "{coord_joined}");
+    assert!(!coord_joined.contains("○ waiting"), "{coord_joined}");
+
+    // Worker card mirrors `main session`'s `label: value` rows and hugs its content tightly.
+    let mon_lines = node_text(&frame, monitor);
+    let mon_joined = mon_lines.join("\n");
+    assert_eq!(mon_lines.len(), 4, "{mon_joined}");
+    assert!(mon_lines[0].contains("monitor ○"), "{mon_joined}");
+    assert!(
+        mon_lines[1].contains("model:  gem-4-hydrogen"),
+        "{mon_joined}"
+    );
+    assert!(mon_lines[2].contains("status: waiting"), "{mon_joined}");
+    assert!(
+        monitor.area.width <= 33,
+        "worker card should hug its content tightly, got width {}:\n{mon_joined}",
+        monitor.area.width
+    );
+    // At most 1 trailing space inside the right border on the longest content line.
+    let trimmed_body = mon_lines[1].trim_end_matches(['│', '┆']);
+    let trailing_spaces = trimmed_body.len() - trimmed_body.trim_end_matches(' ').len();
+    assert_eq!(trailing_spaces, 1, "{mon_joined}");
+
+    // Vertical divider `│` matches the exact 4-row active content height, even if the graph pane is taller.
+    let div_col = (graph_block.area.x..coord_root.x)
+        .find(|&x| (0..4).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│"))
+        .expect("vertical divider");
+    let tall_snap = snap.with_graph_height(Some(10));
+    let tall_frame = layout(&tall_snap, 140, 30);
+    assert_frame_geometry(&tall_frame);
+    let tall_block = tall_frame.block(Region::Graph).expect("tall graph");
+    let tall_buf = drawn_buffer(&tall_frame);
+    assert_eq!(tall_block.area.height, 10);
+    for r in 0..4 {
+        assert_eq!(tall_buf[(div_col, tall_block.area.y + r)].symbol(), "│");
+    }
+    for r in 4..10 {
+        assert_eq!(
+            tall_buf[(div_col, tall_block.area.y + r)].symbol(),
+            " ",
+            "divider must not overhang below active content at row {r}"
+        );
+    }
+}
+
+#[test]
+fn advisor_keeps_main_session_and_coordinator_at_identical_5_row_height() {
+    let snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        Some("gemini-4-pro"),
+        &[NodeSpec {
+            id: "w1",
+            parent: None,
+            kind: Some("swarm"),
+            description: Some("worker-1"),
+            model: Some("gemini-4-neon-high"),
+            state: WorkerState::Working,
+        }],
+        Vec::new(),
+    );
+
+    let frame = layout(&snap, 140, 30);
+    assert_frame_geometry(&frame);
+    let coord_root = frame.graph.root.expect("coordinator root");
+    let graph_block = frame.block(Region::Graph).expect("graph");
+    let buf = drawn_buffer(&frame);
+
+    assert_eq!(coord_root.height, 5);
+    assert_eq!(coord_root.y, graph_block.area.y);
+    assert_eq!(buf[(graph_block.area.x, graph_block.area.y)].symbol(), "╭");
+    assert_eq!(
+        buf[(graph_block.area.x, graph_block.area.y + 4)].symbol(),
+        "╰"
+    );
+
+    let coord_joined = root_text(&frame).join("\n");
+    assert!(coord_joined.contains("model:"), "{coord_joined}");
+    assert!(coord_joined.contains("advisor:"), "{coord_joined}");
+    assert!(coord_joined.contains("gem-4-pro"), "{coord_joined}");
+    assert!(coord_joined.contains("effort:"), "{coord_joined}");
 }

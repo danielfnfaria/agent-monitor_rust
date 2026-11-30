@@ -377,7 +377,9 @@ impl<'a> PaneGraph<'a> {
         if cols < 8 {
             return cols;
         }
+        let natural = natural_swarm_root_width(&self.i.session);
         MAX_SWARM_ROOT_WIDTH
+            .min(natural)
             .min((cols / 3).max(MIN_ROOT_WIDTH))
             .min(cols - 4)
     }
@@ -506,19 +508,68 @@ impl<'a> PaneGraph<'a> {
         }
     }
 
-    /// Coordinator (Queen Bee) root card height in Swarm mode.
+    /// Coordinator (Queen Bee) root card height in Swarm mode: matches `main session`
+    /// identically (2 content lines + optional `advisor` + 2 borders).
     fn swarm_root_height(&self, width: usize) -> usize {
-        let s = &self.i.session;
-        let has_advisor = s.advisor.is_some();
+        let body = 2 + usize::from(self.i.session.advisor.is_some());
         if width < MIN_ROOT_BOX_WIDTH {
-            2 + usize::from(has_advisor) + 1
-        } else if width >= 18 {
-            // Top border + 3 content rows (model, effort, status) (+ advisor) + bottom border.
-            3 + usize::from(has_advisor) + BORDER_LINES as usize
+            body + 1
         } else {
-            // Compact framed coordinator card: 2 content rows (+ advisor) + 2 borders.
-            2 + usize::from(has_advisor) + BORDER_LINES as usize
+            body + BORDER_LINES as usize
         }
+    }
+
+    /// Tight natural width of swarm node cards so cards hug their content cleanly
+    /// without stretching into empty trailing whitespace.
+    fn natural_swarm_node_width(&self, stage: Stage, columns: usize) -> usize {
+        if stage == Stage::Mark {
+            return 1;
+        }
+        let mut best = self.stage_min_width(stage);
+        for n in &self.nodes {
+            if n.column > columns {
+                continue;
+            }
+            let w = if is_alive_swarm_worker(n.v) {
+                let label_w = fixed_width(&worker_label(n.v));
+                match stage {
+                    Stage::Full => {
+                        let line1_val_w = match n.v.model.as_deref() {
+                            Some(m) if !m.trim().is_empty() => fixed_width(&present_model(Some(m))),
+                            _ => fixed_width("swarm"),
+                        };
+                        let line2_val_w = fixed_width(worker_status_badge(n.v.state).1);
+                        let text_w = WORKER_VALUE_COLUMN + line1_val_w.max(line2_val_w);
+                        let body_w = 11 + text_w;
+                        let title_w = label_w + 7;
+                        body_w.max(title_w)
+                    }
+                    Stage::NoName => label_w + 9,
+                    Stage::DescriptionOnly => label_w + 6,
+                    Stage::Mark => 1,
+                }
+            } else {
+                let desc = sanitize(n.v.description.as_deref().unwrap_or(""));
+                let desc_w = if desc.is_empty() {
+                    fixed_width("(no description)")
+                } else {
+                    fixed_width(&desc)
+                };
+                if !n.live {
+                    fixed_width(state_text(n.v.state)) + desc_w + 7
+                } else if stage == Stage::Full {
+                    let kind = sanitize(n.v.kind.as_deref().unwrap_or("agent"));
+                    let model = present_model(n.v.model.as_deref());
+                    let title_w = fixed_width(&kind) + 3 + fixed_width(&model) + 5;
+                    let body_w = desc_w + 6;
+                    title_w.max(body_w)
+                } else {
+                    desc_w + 6
+                }
+            };
+            best = best.max(w);
+        }
+        best.min(self.max_node_width(stage))
     }
 
     // ------------------------------------------------------------ planning
@@ -554,13 +605,18 @@ impl<'a> PaneGraph<'a> {
         let available = width.saturating_sub(root_w);
         let fit = available / (GAP + min_width);
         let columns = fit.min(self.max_column);
+        let cap = if self.swarm {
+            self.natural_swarm_node_width(stage, columns)
+        } else {
+            self.max_node_width(stage)
+        };
         let node_width = if stage == Stage::Mark {
             1
         } else if columns == 0 {
             min_width
         } else {
             ((available - columns * GAP) / columns)
-                .min(self.max_node_width(stage))
+                .min(cap)
                 .max(min_width)
         };
 
@@ -1026,11 +1082,7 @@ impl<'a> PaneGraph<'a> {
         let theme = &self.i.theme;
         let gold = QUEEN_PALETTE.accent;
         let status_color = if s.busy { WORKING_GREEN } else { SLEEP_MUTED };
-        let (status_glyph, status_word) = if s.busy {
-            ("●", "working")
-        } else {
-            ("○", "waiting")
-        };
+        let status_glyph = if s.busy { "●" } else { "○" };
         let glyph = indicator(self.i.tick, s.busy).to_string();
 
         // Unframed plain-text fallback on ultra-narrow terminals.
@@ -1090,62 +1142,60 @@ impl<'a> PaneGraph<'a> {
             let gap = if interior >= SPRITE_WIDTH + 18 { 2 } else { 1 };
             let prefix_len = 1 + SPRITE_WIDTH + gap;
             let text_w = interior.saturating_sub(prefix_len);
-            let show_labels = text_w >= 17;
+            let label_col = if text_w >= 20 {
+                Some(VALUE_COLUMN)
+            } else if text_w >= 17 {
+                Some(9)
+            } else {
+                None
+            };
             sprite_start_col = Some(2);
 
             // Row 0: model
             let mut r0 = LineBuilder::new();
-            if show_labels {
-                r0.fixed("model:  ");
+            if let Some(col) = label_col {
+                field_at(&mut r0, "model:", col);
             }
             root_value(&mut r0, s.model.as_deref());
 
-            // Row 1: effort (with bar when space allows)
-            let mut r1 = LineBuilder::new();
-            if show_labels {
-                r1.fixed("effort: ");
-            }
-            let effort_room = if show_labels {
-                text_w.saturating_sub(8)
-            } else {
-                text_w
-            };
-            if effort_room >= 8 {
-                if let Some((filled, empty)) = s.effort.as_deref().and_then(effort_graphic) {
-                    r1.fixed_with(&"▮".repeat(filled), Some(Role::Effort))
-                        .fixed_with(&"▯".repeat(empty), Some(Role::Dim))
-                        .fixed(" ");
-                }
-            }
-            match &s.effort {
-                Some(e) => r1.data(e),
-                None => r1.data_with("unknown", Some(Role::Dim)),
-            };
-
-            // Optional advisor row
+            // Optional advisor row (present iff `session.advisor` is set, matching `main session`)
             let advisor_row = s.advisor.as_deref().map(|a| {
                 let mut ra = LineBuilder::new();
-                if show_labels {
-                    ra.fixed("advisor:");
-                    ra.fixed(" ");
+                if let Some(col) = label_col {
+                    field_at(&mut ra, "advisor:", col);
                 }
                 root_value(&mut ra, Some(a));
                 ra
             });
 
-            // Status row: `● working` / `○ waiting`
-            let mut r_status = LineBuilder::new();
-            r_status.fixed_colored(
-                &format!("{status_glyph} {status_word}"),
-                if s.busy { Role::Running } else { Role::Dim },
-                status_color,
-            );
+            // Last row: effort (with bar when space allows)
+            let mut r_effort = LineBuilder::new();
+            if let Some(col) = label_col {
+                field_at(&mut r_effort, "effort:", col);
+            }
+            let effort_room = match label_col {
+                Some(col) => text_w.saturating_sub(col),
+                None => text_w,
+            };
+            let effort_need = 6 + s.effort.as_deref().map_or(7, fixed_width).min(6);
+            if effort_room >= effort_need {
+                if let Some((filled, empty)) = s.effort.as_deref().and_then(effort_graphic) {
+                    r_effort
+                        .fixed_with(&"▮".repeat(filled), Some(Role::Effort))
+                        .fixed_with(&"▯".repeat(empty), Some(Role::Dim))
+                        .fixed(" ");
+                }
+            }
+            match &s.effort {
+                Some(e) => r_effort.data(e),
+                None => r_effort.data_with("unknown", Some(Role::Dim)),
+            };
 
-            let mut rows_builders = vec![r0, r1];
+            let mut rows_builders = vec![r0];
             if let Some(ra) = advisor_row {
                 rows_builders.push(ra);
             }
-            rows_builders.push(r_status);
+            rows_builders.push(r_effort);
 
             let pad = " ".repeat(prefix_len);
             for (k, builder) in rows_builders.into_iter().enumerate() {
@@ -1165,7 +1215,7 @@ impl<'a> PaneGraph<'a> {
                 lines.push(finished_box_line(format!("{pad}{text}"), interior, "│"));
             }
         } else {
-            // Compact framed coordinator card (12 <= width < 20): 2-cell mini-queen + text.
+            // Compact framed coordinator card (6 <= width < 18): 2-cell mini-queen + model/effort.
             let prefix_len = 1 + MINI_BEE_WIDTH + 1;
             let text_w = interior.saturating_sub(prefix_len);
             let pad = " ".repeat(prefix_len);
@@ -1191,19 +1241,28 @@ impl<'a> PaneGraph<'a> {
                 lines.push(finished_box_line(format!(" {ta}"), interior, "│"));
             }
 
-            let mut r_status = LineBuilder::new();
-            r_status.fixed_colored(
-                &format!("{status_glyph} {status_word}"),
-                if s.busy { Role::Running } else { Role::Dim },
-                status_color,
-            );
-            let (ts, ss) = r_status.up_to_with_segments(interior.saturating_sub(1));
+            let mut r_effort = LineBuilder::new();
+            let compact_w = interior.saturating_sub(1);
+            let effort_need = 6 + s.effort.as_deref().map_or(7, fixed_width).min(6);
+            if compact_w >= effort_need {
+                if let Some((filled, empty)) = s.effort.as_deref().and_then(effort_graphic) {
+                    r_effort
+                        .fixed_with(&"▮".repeat(filled), Some(Role::Effort))
+                        .fixed_with(&"▯".repeat(empty), Some(Role::Dim))
+                        .fixed(" ");
+                }
+            }
+            match &s.effort {
+                Some(e) => r_effort.data(e),
+                None => r_effort.data_with("unknown", Some(Role::Dim)),
+            };
+            let (te, se) = r_effort.up_to_with_segments(compact_w);
             let row_idx = lines.len();
-            for seg in ss {
+            for seg in se {
                 let c = seg.color.unwrap_or_else(|| theme.color(seg.role));
                 extra_hl.push((row_idx, 2 + seg.x, seg.width, seg.role, c, false));
             }
-            lines.push(finished_box_line(format!(" {ts}"), interior, "│"));
+            lines.push(finished_box_line(format!(" {te}"), interior, "│"));
         }
 
         lines.push(bottom_border(width, false));
@@ -1470,37 +1529,49 @@ impl<'a> PaneGraph<'a> {
             return;
         }
 
-        // Stage::Full — 4-line Swarm Worker Bee Card with roster title + 5x2 half-block bee!
-        let title = abbreviate(&label, interior.saturating_sub(2));
+        // Stage::Full — 4-line Swarm Worker Bee Card mirroring `main session` style.
+        let title = abbreviate(&label, interior.saturating_sub(4));
         let titles: [&str; 1] = [&title];
-        let (top, _) = top_border(
+        let (top, glyph_col) = top_border(
             w,
             if title.is_empty() { &[] } else { &titles },
-            None,
+            Some(status_glyph),
             dashed,
         );
         let bottom = bottom_border(w, dashed);
-        let prefix_len = 1 + SPRITE_WIDTH + 1; // ` ` + 5-col bee + ` `
+        let gap = if interior >= SPRITE_WIDTH + 17 { 2 } else { 1 };
+        let prefix_len = 1 + SPRITE_WIDTH + gap;
         let text_w = interior.saturating_sub(prefix_len);
+        let show_labels = text_w >= 15;
+        let value_w = if show_labels {
+            text_w.saturating_sub(WORKER_VALUE_COLUMN)
+        } else {
+            text_w
+        };
         let pad = " ".repeat(prefix_len);
 
-        // Interior row 0: lifecycle indicator (`● working` / `○ waiting` / `? unknown`).
-        let status_full = format!("{status_glyph} {status_word}");
-        let status_text = abbreviate(&status_full, text_w);
+        // Interior row 0: `model:  <abbreviated-model>` (or `role:   swarm` if model is absent).
+        let (row0_label, row0_val) = match v.model.as_deref() {
+            Some(m) if !m.trim().is_empty() => ("model:", present_model(Some(m))),
+            _ => ("role:", "swarm".to_owned()),
+        };
         let mut r0 = LineBuilder::new();
-        r0.fixed(&pad).fixed(&status_text);
+        r0.fixed(&pad);
+        if show_labels {
+            field_at(&mut r0, row0_label, WORKER_VALUE_COLUMN);
+        }
+        let val0_text = abbreviate(&row0_val, value_w);
+        abbreviated_data(&mut r0, &val0_text);
         let line0 = box_line(r0, interior, side);
 
-        // Interior row 1: abbreviated model (dimmed) when present.
-        let model_text = match v.model.as_deref() {
-            Some(m) if !m.trim().is_empty() => abbreviate(&present_model(Some(m)), text_w),
-            _ => String::new(),
-        };
+        // Interior row 1: `status: <working|waiting|unknown>`.
+        let status_text = abbreviate(status_word, value_w);
         let mut r1 = LineBuilder::new();
         r1.fixed(&pad);
-        if !model_text.is_empty() {
-            abbreviated_data(&mut r1, &model_text);
+        if show_labels {
+            field_at(&mut r1, "status:", WORKER_VALUE_COLUMN);
         }
+        r1.fixed(&status_text);
         let line1 = box_line(r1, interior, side);
 
         let lines = [top, line0, line1, bottom];
@@ -1520,9 +1591,9 @@ impl<'a> PaneGraph<'a> {
             }
         }
 
-        // Top border title: worker roster label in vibrant worker color.
+        // Top border title: worker roster label in vibrant worker color + status glyph.
         let title_w = fixed_width(&title);
-        if title_w > 0 {
+        if title_w > 0 && interior >= title_w + 4 {
             push_highlight(
                 highlights,
                 screen_y,
@@ -1534,44 +1605,32 @@ impl<'a> PaneGraph<'a> {
                 v.state != AgentState::Interrupted,
             );
         }
-        let text_col = x + 1 + prefix_len;
-        // Interior row 0: status indicator in lifecycle color.
+        if let Some(c) = glyph_col {
+            push_highlight(
+                highlights,
+                screen_y,
+                x + c,
+                y,
+                1,
+                if n.live { Role::Running } else { Role::Dim },
+                status_color,
+                n.live,
+            );
+        }
+
+        // Interior row 1: status value (`working` / `waiting` / `unknown`) in lifecycle color.
+        let status_val_col = x + 1 + prefix_len + if show_labels { WORKER_VALUE_COLUMN } else { 0 };
         let status_w = fixed_width(&status_text);
         push_highlight(
             highlights,
             screen_y,
-            text_col,
-            y + 1,
+            status_val_col,
+            y + 2,
             status_w,
             if n.live { Role::Running } else { Role::Dim },
             status_color,
             false,
         );
-        if n.live && status_w > 0 {
-            push_highlight(
-                highlights,
-                screen_y,
-                text_col,
-                y + 1,
-                1,
-                Role::Running,
-                status_color,
-                true,
-            );
-        }
-        // Interior row 1: model in dim color.
-        if !model_text.is_empty() {
-            push_highlight(
-                highlights,
-                screen_y,
-                text_col,
-                y + 2,
-                fixed_width(&model_text),
-                Role::Dim,
-                self.i.theme.color(Role::Dim),
-                false,
-            );
-        }
 
         // Overlay 5x2 half-block pixel-art worker bee sprite!
         let sprite = render_bee(
@@ -2043,6 +2102,51 @@ fn split_dual_widths(
     Some((left_w, DUAL_DIVIDER_WIDTH, right_w))
 }
 
+fn natural_swarm_root_width(s: &MainSession) -> usize {
+    let title_w = 21;
+    let prefix_and_borders = 2 + 1 + SPRITE_WIDTH + 2 + 1;
+    let model_w =
+        prefix_and_borders + VALUE_COLUMN + fixed_width(&present_model(s.model.as_deref()));
+    let advisor_w = s
+        .advisor
+        .as_deref()
+        .map(|a| prefix_and_borders + VALUE_COLUMN + fixed_width(&present_model(Some(a))))
+        .unwrap_or(0);
+    let effort_w = match s.effort.as_deref() {
+        Some(e) => {
+            let graphic = if effort_graphic(e).is_some() { 6 } else { 0 };
+            prefix_and_borders + VALUE_COLUMN + graphic + fixed_width(&sanitize(e))
+        }
+        None => prefix_and_borders + VALUE_COLUMN + fixed_width("unknown"),
+    };
+    title_w.max(model_w).max(advisor_w).max(effort_w)
+}
+
+fn shift_composition_down(comp: &mut Composition, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    let rows = comp.lines.len();
+    let mut shifted = vec![String::new(); delta];
+    shifted.append(&mut comp.lines);
+    shifted.truncate(rows);
+    comp.lines = shifted;
+    let dy = delta as u16;
+    if let Some(root) = comp.info.root.as_mut() {
+        root.y += dy;
+    }
+    for n in &mut comp.info.nodes {
+        n.area.y += dy;
+        n.arrow.1 += dy;
+    }
+    for h in &mut comp.info.highlights {
+        h.y += dy;
+    }
+    for p in &mut comp.info.pixel_cells {
+        p.y += dy;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compose_dual(
     left: &PaneGraph<'_>,
@@ -2055,15 +2159,49 @@ fn compose_dual(
     force: Option<Stage>,
 ) -> Composition {
     let left_force = (!left.nodes.is_empty()).then_some(force).flatten();
-    let left_comp = left.compose(left_w as u16, height, screen_y, left_force);
+    let mut left_comp = left.compose(left_w as u16, height, screen_y, left_force);
     let mut right_comp = right.compose(right_w as u16, height, screen_y, force);
 
     let rows = height as usize;
+    let content_len = |lines: &[String]| {
+        lines
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map(|idx| idx + 1)
+            .unwrap_or(0)
+    };
+    let left_root_y = left_comp
+        .info
+        .root
+        .map(|r| (r.y - screen_y) as usize)
+        .unwrap_or(0);
+    let right_root_y = right_comp
+        .info
+        .root
+        .map(|r| (r.y - screen_y) as usize)
+        .unwrap_or(0);
+    if left_root_y < right_root_y {
+        let delta = right_root_y - left_root_y;
+        if content_len(&left_comp.lines) + delta <= rows {
+            shift_composition_down(&mut left_comp, delta);
+        }
+    } else if right_root_y < left_root_y {
+        let delta = left_root_y - right_root_y;
+        if content_len(&right_comp.lines) + delta <= rows {
+            shift_composition_down(&mut right_comp, delta);
+        }
+    }
+
+    let active_rows = content_len(&left_comp.lines).max(content_len(&right_comp.lines));
     let mut lines = Vec::with_capacity(rows);
     let mut highlights = left_comp.info.highlights;
     let div_x = left_w + 1;
     let div_color = left.i.theme.color(Role::Dim);
     for r in 0..rows {
+        if r >= active_rows {
+            lines.push(String::new());
+            continue;
+        }
         let l_line = left_comp.lines.get(r).map(String::as_str).unwrap_or("");
         let r_line = right_comp.lines.get(r).map(String::as_str).unwrap_or("");
         let pad = left_w.saturating_sub(fixed_width(l_line));
@@ -2154,10 +2292,16 @@ pub fn root_width(width: usize) -> usize {
 /// Column of the values in the root box: the longest label (`advisor:`) plus two
 /// spaces. All values start on it.
 const VALUE_COLUMN: usize = 10;
+/// Column of the values in Swarm worker bee cards (`status: ` is 8 cells).
+const WORKER_VALUE_COLUMN: usize = 8;
 
 /// Label of the field, padded up to [`VALUE_COLUMN`].
 fn field(m: &mut LineBuilder, label: &str) {
-    let missing = VALUE_COLUMN.saturating_sub(fixed_width(label));
+    field_at(m, label, VALUE_COLUMN);
+}
+
+fn field_at(m: &mut LineBuilder, label: &str, col: usize) {
+    let missing = col.saturating_sub(fixed_width(label));
     m.fixed(label).fixed(&" ".repeat(missing));
 }
 
