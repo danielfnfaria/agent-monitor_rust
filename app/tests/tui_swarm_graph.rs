@@ -453,12 +453,12 @@ fn alive_worker_bees_display_lifecycle_states_and_per_worker_colors_while_killed
             .expect(id)
     };
 
-    // 1. Running worker (`discovery-dev`): awake bee, solid border, `●` in title + `model:` / `status: working`, vibrant border+label.
+    // 1. Running worker (`discovery-dev`): awake bee, solid border, animated spinner in title + `model:` / `status: working`, vibrant border+label.
     let running = by_id("w-discovery");
     let running_lines = node_text(&frame, running);
     let running_txt = running_lines.join("\n");
     assert!(
-        running_lines[0].contains("discovery-dev ●"),
+        running_lines[0].contains("discovery-dev ⠋"),
         "{running_txt}"
     );
     assert!(running_lines[1].contains("model:"), "{running_txt}");
@@ -921,7 +921,7 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     let dev = node_by_id(SWARM_IDS[3]);
     let dev_lines = node_text(&frame, dev);
     let dev_txt = dev_lines.join("\n");
-    assert!(dev_lines[0].contains("discovery-dev ●"), "{dev_txt}");
+    assert!(dev_lines[0].contains("discovery-dev ⠋"), "{dev_txt}");
     assert!(dev_lines[2].contains("status: working"), "{dev_txt}");
     assert!(!dev_txt.contains(" z "));
     let dev_fg = buf[(dev.area.x, dev.area.y)].fg;
@@ -930,7 +930,7 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     let helper = node_by_id(SWARM_IDS[4]);
     let helper_lines = node_text(&frame, helper);
     let helper_txt = helper_lines.join("\n");
-    assert!(helper_lines[0].contains("helper-auditor ●"), "{helper_txt}");
+    assert!(helper_lines[0].contains("helper-auditor ⠋"), "{helper_txt}");
     assert!(helper_lines[2].contains("status: working"), "{helper_txt}");
     let helper_fg = buf[(helper.area.x, helper.area.y)].fg;
     assert_eq!(helper_fg, worker_palette("helper-auditor").accent);
@@ -1108,7 +1108,7 @@ fn dual_view_renders_regular_non_swarm_subagents_on_left_and_swarm_on_right() {
     assert!(node_text(&frame, reg2).join("\n").contains("draft design"));
     let sw1_lines = node_text(&frame, sw1);
     let sw1_txt = sw1_lines.join("\n");
-    assert!(sw1_lines[0].contains("swarm-worker ●"), "{sw1_txt}");
+    assert!(sw1_lines[0].contains("swarm-worker ⠋"), "{sw1_txt}");
     assert!(sw1_lines[2].contains("status: working"), "{sw1_txt}");
     assert_eq!(
         buf[(sw1.area.x, sw1.area.y)].fg,
@@ -1200,7 +1200,7 @@ fn killed_swarm_worker_excluded_unless_passthrough_for_alive_child() {
     assert_eq!(alive_child.column, 2);
     let child_lines = node_text(&frame, alive_child);
     let child_txt = child_lines.join("\n");
-    assert!(child_lines[0].contains("alive-helper ●"), "{child_txt}");
+    assert!(child_lines[0].contains("alive-helper ⠋"), "{child_txt}");
     assert!(child_lines[2].contains("status: working"), "{child_txt}");
 
     // Legend and footer count both killed workers (`dead-leaf` and `dead-lead`).
@@ -1818,7 +1818,7 @@ fn claude_octopus_dual_view_renders_crowned_lead_and_colored_subagents_aligned_a
     assert_eq!(explore.area.height, 4);
     let explore_lines = node_text(&frame, explore);
     let explore_txt = explore_lines.join("\n");
-    assert!(explore_lines[0].contains("Explore ●"), "{explore_txt}");
+    assert!(explore_lines[0].contains("Explore ⠋"), "{explore_txt}");
     assert!(
         explore_lines[1].contains("model:  haiku-4.5"),
         "{explore_txt}"
@@ -1838,7 +1838,7 @@ fn claude_octopus_dual_view_renders_crowned_lead_and_colored_subagents_aligned_a
     assert!(plan.area.x > explore.area.x + explore.area.width);
     let plan_lines = node_text(&frame, plan);
     let plan_txt = plan_lines.join("\n");
-    assert!(plan_lines[0].contains("draft architecture ●"), "{plan_txt}");
+    assert!(plan_lines[0].contains("draft architecture ⠋"), "{plan_txt}");
     assert!(plan_lines[1].contains("kind:   agent"), "{plan_txt}");
     assert!(plan_lines[2].contains("status: working"), "{plan_txt}");
     let (ax, ay) = plan.arrow;
@@ -2404,6 +2404,110 @@ fn real_claude_code_fixture_end_to_end_octopus_dual_view_and_dense_marks() {
             for c in 0..sp.cols {
                 assert_eq!(term.backend().buffer()[(sp.col + c, sp.row)].symbol(), " ");
             }
+        }
+    }
+}
+
+#[test]
+fn stage_noname_animates_spinner_and_mini_sprites_for_bee_and_octopus() {
+    let cases = [
+        (
+            Some(SessionPlatform::Antigravity),
+            Some("swarm"),
+            "iam-scout",
+            SpriteVariant::MiniWorkerWorking0,
+            SpriteVariant::MiniWorkerWorking1,
+            SpriteVariant::MiniWorkerWaiting,
+        ),
+        (
+            Some(SessionPlatform::ClaudeCode),
+            Some("Explore"),
+            "scan auth",
+            SpriteVariant::MiniOctopusWorking0,
+            SpriteVariant::MiniOctopusWorking1,
+            SpriteVariant::MiniOctopusWaiting,
+        ),
+    ];
+
+    for (platform, kind, desc, work0, work1, wait_var) in cases {
+        let specs = [
+            NodeSpec {
+                id: "w-run",
+                parent: None,
+                kind,
+                description: Some(desc),
+                model: Some("gemini-4-neon"),
+                state: WorkerState::Working,
+            },
+            NodeSpec {
+                id: "w-wait",
+                parent: None,
+                kind,
+                description: Some("idle-worker"),
+                model: Some("gemini-4-neon"),
+                state: WorkerState::Waiting,
+            },
+        ];
+
+        let snap0 = build_snapshot(platform, true, None, &specs, Vec::new()).with_tick(0);
+        let snap1 = build_snapshot(platform, true, None, &specs, Vec::new()).with_tick(1);
+        let f0 = layout_with_stage(&snap0, 80, 28, Some(Stage::NoName));
+        let f1 = layout_with_stage(&snap1, 80, 28, Some(Stage::NoName));
+
+        let run0 = f0
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == AgentId::new("w-run"))
+            .expect("w-run tick 0");
+        let run1 = f1
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == AgentId::new("w-run"))
+            .expect("w-run tick 1");
+
+        let run0_txt = node_text(&f0, run0).join("\n");
+        let run1_txt = node_text(&f1, run1).join("\n");
+
+        // Running worker animates braille spinner across ticks.
+        assert!(run0_txt.contains('⠋'), "tick 0 should show ⠋: {run0_txt}");
+        assert!(run1_txt.contains('⠙'), "tick 1 should show ⠙: {run1_txt}");
+        assert!(
+            !run0_txt.contains('●'),
+            "must not show static ●: {run0_txt}"
+        );
+
+        // Running worker animates 2-frame mini sprite placement across tick=0 and tick=1.
+        let placement_variant = |f: &Frame, node: &FrameNode| -> SpriteVariant {
+            f.graph
+                .sprite_placements
+                .iter()
+                .find(|p| {
+                    p.row == node.area.y + 1
+                        && p.col >= node.area.x
+                        && p.col < node.area.x + node.area.width
+                })
+                .expect("sprite placement inside node")
+                .sprite
+                .variant
+        };
+        assert_eq!(placement_variant(&f0, run0), work0);
+        assert_eq!(placement_variant(&f1, run1), work1);
+
+        // In Antigravity swarm mode, waiting worker stays visible with static ○ and waiting sprite.
+        if let Some(wait0) = f0
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == AgentId::new("w-wait"))
+        {
+            let wait0_txt = node_text(&f0, wait0).join("\n");
+            assert!(
+                wait0_txt.contains('○'),
+                "waiting should show ○: {wait0_txt}"
+            );
+            assert_eq!(placement_variant(&f0, wait0), wait_var);
         }
     }
 }

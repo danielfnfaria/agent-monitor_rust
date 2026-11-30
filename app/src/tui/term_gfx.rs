@@ -7,8 +7,10 @@
 
 use super::swarm_art::{SPRITE_VARIANT_STRIDE, SpriteKey, SpritePlacement, rasterize_sprite_rgba};
 use super::terminal::mark_kitty_gfx_active;
+use ratatui::style::Color;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
+use std::sync::Arc;
 
 /// Kitty Graphics Protocol base image ID offset (`100_000 + ...`).
 const KITTY_IMAGE_ID_BASE: u32 = 100_000;
@@ -246,7 +248,13 @@ pub const fn kitty_image_id(key: SpriteKey) -> u32 {
 struct ActiveKitty {
     placement: SpritePlacement,
     image_id: u32,
-    placement_id: u32,
+}
+
+#[derive(Debug, Clone)]
+struct CachedKitty {
+    width: u32,
+    height: u32,
+    b64: String,
 }
 
 #[derive(Debug, Clone)]
@@ -261,9 +269,10 @@ pub struct GfxSession<W: Write> {
     writer: W,
     protocol: Option<GraphicsProtocol>,
     last_viewport: Option<(u16, u16)>,
-    uploaded_kitty: HashSet<SpriteKey>,
+    last_style: Option<(Color, Color)>,
+    kitty_b64_cache: HashMap<SpriteKey, Arc<CachedKitty>>,
     active_kitty: Vec<ActiveKitty>,
-    next_pid: u32,
+    next_image_id: u32,
     png_cache: HashMap<SpriteKey, CachedPng>,
     active_iterm: Vec<SpritePlacement>,
     kitty_emitted: bool,
@@ -281,9 +290,10 @@ impl<W: Write> GfxSession<W> {
             writer,
             protocol,
             last_viewport: None,
-            uploaded_kitty: HashSet::new(),
+            last_style: None,
+            kitty_b64_cache: HashMap::new(),
             active_kitty: Vec::new(),
-            next_pid: 1,
+            next_image_id: KITTY_IMAGE_ID_BASE,
             png_cache: HashMap::new(),
             active_iterm: Vec::new(),
             kitty_emitted: false,
@@ -305,20 +315,38 @@ impl<W: Write> GfxSession<W> {
         &self.writer
     }
 
-    fn alloc_pid(&mut self) -> u32 {
-        let pid = self.next_pid;
-        self.next_pid = self.next_pid.wrapping_add(1).max(1);
-        pid
+    fn alloc_image_id(&mut self) -> u32 {
+        let id = self.next_image_id;
+        self.next_image_id = if self.next_image_id == u32::MAX {
+            KITTY_IMAGE_ID_BASE
+        } else {
+            self.next_image_id + 1
+        };
+        id
     }
 
     /// Synchronizes displayed sprites with `placements` for `viewport`.
     ///
     /// Emits zero bytes when `viewport` and `placements` are unchanged.
     pub fn sync(&mut self, viewport: (u16, u16), placements: &[SpritePlacement]) -> io::Result<()> {
+        self.sync_with_style(viewport, None, placements)
+    }
+
+    /// Synchronizes displayed sprites with `placements` for `viewport` and `style_key`.
+    ///
+    /// Emits zero bytes when `viewport`, `style_key`, and `placements` are unchanged.
+    /// A change in `style_key` (e.g. theme or `/color` change) triggers a clean re-draw
+    /// so sprites are re-placed over cells repainted by `ratatui`.
+    pub fn sync_with_style(
+        &mut self,
+        viewport: (u16, u16),
+        style_key: Option<(Color, Color)>,
+        placements: &[SpritePlacement],
+    ) -> io::Result<()> {
         match self.protocol {
             None => Ok(()),
-            Some(GraphicsProtocol::Kitty) => self.sync_kitty(viewport, placements),
-            Some(GraphicsProtocol::ITerm2) => self.sync_iterm(viewport, placements),
+            Some(GraphicsProtocol::Kitty) => self.sync_kitty(viewport, style_key, placements),
+            Some(GraphicsProtocol::ITerm2) => self.sync_iterm(viewport, style_key, placements),
         }
     }
 
@@ -327,10 +355,7 @@ impl<W: Write> GfxSession<W> {
         match self.protocol {
             None => Ok(()),
             Some(GraphicsProtocol::Kitty) => {
-                if self.kitty_emitted
-                    || !self.active_kitty.is_empty()
-                    || !self.uploaded_kitty.is_empty()
-                {
+                if self.kitty_emitted || !self.active_kitty.is_empty() {
                     let mut buf = Vec::with_capacity(64);
                     begin_sync_frame(&mut buf);
                     buf.extend_from_slice(b"\x1b_Ga=d,d=A,q=2\x1b\\");
@@ -339,8 +364,8 @@ impl<W: Write> GfxSession<W> {
                     self.writer.flush()?;
                 }
                 self.active_kitty.clear();
-                self.uploaded_kitty.clear();
                 self.last_viewport = None;
+                self.last_style = None;
                 self.kitty_emitted = false;
                 super::terminal::clear_kitty_gfx_active();
                 Ok(())
@@ -358,6 +383,7 @@ impl<W: Write> GfxSession<W> {
                 }
                 self.active_iterm.clear();
                 self.last_viewport = None;
+                self.last_style = None;
                 Ok(())
             }
         }
@@ -366,10 +392,13 @@ impl<W: Write> GfxSession<W> {
     fn sync_kitty(
         &mut self,
         viewport: (u16, u16),
+        style_key: Option<(Color, Color)>,
         placements: &[SpritePlacement],
     ) -> io::Result<()> {
         let resized = self.last_viewport != Some(viewport);
-        if !resized
+        let style_changed = self.last_style != style_key;
+        let full_redraw = resized || style_changed;
+        if !full_redraw
             && self.active_kitty.len() == placements.len()
             && self
                 .active_kitty
@@ -386,23 +415,21 @@ impl<W: Write> GfxSession<W> {
         let mut next_active = Vec::with_capacity(placements.len());
         let mut to_place: Vec<ActiveKitty> = Vec::new();
 
-        if resized {
-            if !self.active_kitty.is_empty() {
-                buf.extend_from_slice(b"\x1b_Ga=d,d=a,q=2\x1b\\");
-                self.active_kitty.clear();
+        if full_redraw {
+            for old in self.active_kitty.drain(..) {
+                write!(buf, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", old.image_id)?;
             }
             for &p in placements {
                 let entry = ActiveKitty {
                     placement: p,
-                    image_id: kitty_image_id(p.sprite),
-                    placement_id: self.alloc_pid(),
+                    image_id: self.alloc_image_id(),
                 };
                 next_active.push(entry);
                 to_place.push(entry);
             }
         } else {
-            // Retain unchanged placements in place; delete only stale ones (lowercase d=i
-            // keeps the uploaded image cached in the terminal).
+            // Retain unchanged placements in place; delete removed/changed placements with
+            // uppercase d=I on their unique image_id so other placements are unaffected.
             let mut reused = vec![false; self.active_kitty.len()];
             for &p in placements {
                 if let Some(pos) = self
@@ -416,8 +443,7 @@ impl<W: Write> GfxSession<W> {
                 } else {
                     let entry = ActiveKitty {
                         placement: p,
-                        image_id: kitty_image_id(p.sprite),
-                        placement_id: self.alloc_pid(),
+                        image_id: self.alloc_image_id(),
                     };
                     next_active.push(entry);
                     to_place.push(entry);
@@ -425,33 +451,29 @@ impl<W: Write> GfxSession<W> {
             }
             for (idx, old) in self.active_kitty.iter().enumerate() {
                 if !reused[idx] {
-                    write!(
-                        buf,
-                        "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\",
-                        old.image_id, old.placement_id
-                    )?;
+                    write!(buf, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", old.image_id)?;
                 }
             }
         }
 
         for entry in &to_place {
-            let key = entry.placement.sprite;
-            if self.uploaded_kitty.insert(key) {
-                write_kitty_upload(&mut buf, entry.image_id, key)?;
-            }
-        }
-
-        for entry in &to_place {
             let p = entry.placement;
-            write!(
-                buf,
-                "\x1b[{};{}H\x1b_Ga=p,i={},p={},c={},r={},C=1,q=2\x1b\\",
-                p.row + 1,
-                p.col + 1,
+            let cached = Arc::clone(self.kitty_b64_cache.entry(p.sprite).or_insert_with(|| {
+                let sprite = rasterize_sprite_rgba(p.sprite);
+                let b64 = encode_base64(&sprite.rgba);
+                Arc::new(CachedKitty {
+                    width: sprite.width,
+                    height: sprite.height,
+                    b64,
+                })
+            }));
+            write_kitty_transmit_and_place(
+                &mut buf,
                 entry.image_id,
-                entry.placement_id,
-                p.cols,
-                p.rows
+                p,
+                cached.width,
+                cached.height,
+                &cached.b64,
             )?;
         }
 
@@ -460,9 +482,9 @@ impl<W: Write> GfxSession<W> {
         self.writer.flush()?;
 
         self.last_viewport = Some(viewport);
+        self.last_style = style_key;
         self.active_kitty = next_active;
-        if !self.kitty_emitted && (!self.uploaded_kitty.is_empty() || !self.active_kitty.is_empty())
-        {
+        if !self.kitty_emitted && !self.active_kitty.is_empty() {
             self.kitty_emitted = true;
             mark_kitty_gfx_active();
         }
@@ -472,10 +494,13 @@ impl<W: Write> GfxSession<W> {
     fn sync_iterm(
         &mut self,
         viewport: (u16, u16),
+        style_key: Option<(Color, Color)>,
         placements: &[SpritePlacement],
     ) -> io::Result<()> {
         let resized = self.last_viewport != Some(viewport);
-        if !resized
+        let style_changed = self.last_style != style_key;
+        let full_redraw = resized || style_changed;
+        if !full_redraw
             && self.active_iterm.len() == placements.len()
             && self.active_iterm == placements
         {
@@ -499,14 +524,14 @@ impl<W: Write> GfxSession<W> {
             for r in 0..old.rows {
                 for c in 0..old.cols {
                     let cell = (old.col + c, old.row + r);
-                    if resized || !occupied_cells.contains(&cell) {
+                    if full_redraw || !occupied_cells.contains(&cell) {
                         write!(buf, "\x1b[{};{}H ", cell.1 + 1, cell.0 + 1)?;
                     }
                 }
             }
         }
 
-        let to_draw: Vec<SpritePlacement> = if resized {
+        let to_draw: Vec<SpritePlacement> = if full_redraw {
             placements.to_vec()
         } else {
             placements
@@ -540,6 +565,7 @@ impl<W: Write> GfxSession<W> {
         self.writer.flush()?;
 
         self.last_viewport = Some(viewport);
+        self.last_style = style_key;
         self.active_iterm = placements.to_vec();
         Ok(())
     }
@@ -562,9 +588,15 @@ fn clear_cells_with_spaces(buf: &mut Vec<u8>, col: u16, row: u16, cols: u16, row
     }
 }
 
-fn write_kitty_upload(buf: &mut Vec<u8>, image_id: u32, key: SpriteKey) -> io::Result<()> {
-    let sprite = rasterize_sprite_rgba(key);
-    let b64 = encode_base64(&sprite.rgba);
+fn write_kitty_transmit_and_place(
+    buf: &mut Vec<u8>,
+    image_id: u32,
+    p: SpritePlacement,
+    width: u32,
+    height: u32,
+    b64: &str,
+) -> io::Result<()> {
+    write!(buf, "\x1b[{};{}H", p.row + 1, p.col + 1)?;
     let bytes = b64.as_bytes();
     let total_chunks = bytes.len().max(1).div_ceil(KITTY_CHUNK_BYTES);
     for (idx, chunk) in bytes.chunks(KITTY_CHUNK_BYTES).enumerate() {
@@ -574,14 +606,14 @@ fn write_kitty_upload(buf: &mut Vec<u8>, image_id: u32, key: SpriteKey) -> io::R
         if is_first && is_last {
             write!(
                 buf,
-                "\x1b_Ga=t,f=32,s={},v={},i={},q=2;",
-                sprite.width, sprite.height, image_id
+                "\x1b_Ga=T,f=32,s={width},v={height},i={image_id},c={},r={},C=1,q=2;",
+                p.cols, p.rows
             )?;
         } else if is_first {
             write!(
                 buf,
-                "\x1b_Ga=t,f=32,s={},v={},i={},q=2,m={more};",
-                sprite.width, sprite.height, image_id
+                "\x1b_Ga=T,f=32,s={width},v={height},i={image_id},c={},r={},C=1,q=2,m={more};",
+                p.cols, p.rows
             )?;
         } else {
             write!(buf, "\x1b_Gm={more};")?;
@@ -760,9 +792,9 @@ mod tests {
     }
 
     #[test]
-    fn kitty_uploads_once_skips_unchanged_frames_diffs_and_clears() {
+    fn kitty_transmits_atomically_skips_unchanged_diffs_and_clears() {
         let mut gfx = GfxSession::with_protocol(Vec::<u8>::new(), Some(GraphicsProtocol::Kitty));
-        let p0 = sample_placement(4, 5, SpriteVariant::QueenWorking0);
+        let p_wait = sample_placement(4, 5, SpriteVariant::QueenWaiting);
         let worker_p = SpritePlacement {
             col: 42,
             row: 5,
@@ -777,49 +809,112 @@ mod tests {
             },
         };
 
-        // Frame 1: uploads both sprites and places both inside ESC 7 + ?2026h ... ?2026l + ESC 8.
-        gfx.sync((100, 30), &[p0, worker_p]).unwrap();
+        // Frame 1: transmits+places both sprites atomically (a=T) inside ESC 7 + ?2026h ... ?2026l + ESC 8.
+        gfx.sync((100, 30), &[p_wait, worker_p]).unwrap();
         let out1 = String::from_utf8(gfx.writer().clone()).unwrap();
         assert!(out1.starts_with("\x1b7\x1b[?2026h"));
         assert!(out1.ends_with("\x1b[?2026l\x1b8"));
-        assert_eq!(out1.matches("a=t,f=32,s=80,v=64").count(), 2);
-        assert!(out1.contains("\x1b[6;5H\x1b_Ga=p,i="));
-        assert!(out1.contains(",c=5,r=2,C=1,q=2\x1b\\"));
+        assert_eq!(out1.matches("a=T,f=32,s=80,v=64").count(), 2);
+        assert!(!out1.contains("a=p,"));
+        assert!(out1.contains("\x1b[6;5H\x1b_Ga=T,f=32,s=80,v=64,i=100000,c=5,r=2,C=1,q=2,m=1;"));
+        assert!(out1.contains("\x1b[6;43H\x1b_Ga=T,f=32,s=80,v=64,i=100001,c=5,r=2,C=1,q=2,m=1;"));
 
         // Frame 2: identical viewport & placements -> 0 bytes emitted.
         let len_after_f1 = gfx.writer().len();
-        gfx.sync((100, 30), &[p0, worker_p]).unwrap();
+        gfx.sync((100, 30), &[p_wait, worker_p]).unwrap();
         assert_eq!(gfx.writer().len(), len_after_f1);
 
-        // Frame 3: queen flutters to QueenWorking1; worker stays -> deletes only queen's old placement
-        // with lowercase d=i (keeps upload cache), uploads QueenWorking1, leaves worker untouched.
-        let p1 = sample_placement(4, 5, SpriteVariant::QueenWorking1);
-        gfx.sync((100, 30), &[p1, worker_p]).unwrap();
+        // Frame 3: waiting -> working transition -> deletes queen's old unique ID (100000) with d=I
+        // and transmits QueenWorking0 atomically with a=T and a new unique ID (100002), leaving worker untouched.
+        let p_work = sample_placement(4, 5, SpriteVariant::QueenWorking0);
+        gfx.sync((100, 30), &[p_work, worker_p]).unwrap();
         let out3 = String::from_utf8(gfx.writer()[len_after_f1..].to_vec()).unwrap();
-        assert_eq!(out3.matches("a=t,f=32").count(), 1);
-        assert_eq!(out3.matches("a=d,d=i").count(), 1);
-        assert_eq!(out3.matches("a=p,i=").count(), 1);
+        assert!(out3.contains("\x1b_Ga=d,d=I,i=100000,q=2\x1b\\"));
+        assert_eq!(out3.matches("a=d,d=I").count(), 1);
+        assert_eq!(out3.matches("a=T,f=32,s=80,v=64").count(), 1);
+        assert!(out3.contains("i=100002,c=5,r=2,C=1,q=2"));
+        assert!(!out3.contains("a=p,"));
 
-        // Frame 4: switch back to QueenWorking0 -> NO re-upload because image is cached!
+        // Frame 4: working -> waiting transition -> deletes 100002 with d=I AND re-transmits via a=T
+        // with fresh ID 100003 (never a dangling a=p!).
         let len_after_f3 = gfx.writer().len();
-        gfx.sync((100, 30), &[p0, worker_p]).unwrap();
+        gfx.sync((100, 30), &[p_wait, worker_p]).unwrap();
         let out4 = String::from_utf8(gfx.writer()[len_after_f3..].to_vec()).unwrap();
-        assert_eq!(out4.matches("a=t,f=32").count(), 0);
-        assert_eq!(out4.matches("a=p,i=").count(), 1);
+        assert!(out4.contains("\x1b_Ga=d,d=I,i=100002,q=2\x1b\\"));
+        assert_eq!(out4.matches("a=T,f=32,s=80,v=64").count(), 1);
+        assert!(out4.contains("i=100003,c=5,r=2,C=1,q=2"));
+        assert!(!out4.contains("a=p,"));
 
-        // Frame 5: viewport resize -> deletes all placements with lowercase d=a (retaining uploads) and re-places.
+        // Frame 5: viewport resize -> deletes both active IDs (100003, 100001) with d=I and re-transmits via a=T.
         let len_after_f4 = gfx.writer().len();
-        gfx.sync((120, 35), &[p0, worker_p]).unwrap();
+        gfx.sync((120, 35), &[p_wait, worker_p]).unwrap();
         let out5 = String::from_utf8(gfx.writer()[len_after_f4..].to_vec()).unwrap();
-        assert!(out5.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
-        assert_eq!(out5.matches("a=t,f=32").count(), 0);
-        assert_eq!(out5.matches("a=p,i=").count(), 2);
+        assert!(out5.contains("\x1b_Ga=d,d=I,i=100003,q=2\x1b\\"));
+        assert!(out5.contains("\x1b_Ga=d,d=I,i=100001,q=2\x1b\\"));
+        assert_eq!(out5.matches("a=T,f=32,s=80,v=64").count(), 2);
+        assert!(!out5.contains("a=p,"));
 
         // clear_all emits uppercase d=A cleanup inside sync frame.
         let len_after_f5 = gfx.writer().len();
         gfx.clear_all().unwrap();
         let out_clear = String::from_utf8(gfx.writer()[len_after_f5..].to_vec()).unwrap();
         assert!(out_clear.contains("\x1b_Ga=d,d=A,q=2\x1b\\"));
+    }
+
+    #[test]
+    fn kitty_distinct_image_ids_for_shared_sprite_bucket_and_style_redraw() {
+        let mut gfx = GfxSession::with_protocol(Vec::<u8>::new(), Some(GraphicsProtocol::Kitty));
+        let w1 = SpritePlacement {
+            col: 4,
+            row: 5,
+            cols: 5,
+            rows: 2,
+            sprite: SpriteKey {
+                variant: SpriteVariant::WorkerWaiting,
+                palette: PaletteKey::Worker {
+                    index: 0,
+                    tone: PaletteTone::Vibrant,
+                },
+            },
+        };
+        let w2 = SpritePlacement {
+            col: 40,
+            row: 5,
+            cols: 5,
+            rows: 2,
+            sprite: w1.sprite,
+        };
+
+        let style_a = (Color::Reset, Color::Reset);
+        let style_b = (Color::White, Color::Black);
+
+        // Two simultaneous placements with the exact same (variant, palette) get distinct image_ids.
+        gfx.sync_with_style((100, 30), Some(style_a), &[w1, w2])
+            .unwrap();
+        let out1 = String::from_utf8(gfx.writer().clone()).unwrap();
+        assert!(out1.contains("i=100000,"));
+        assert!(out1.contains("i=100001,"));
+
+        // Unchanged style + placements -> 0 bytes.
+        let len_after_f1 = gfx.writer().len();
+        gfx.sync_with_style((100, 30), Some(style_a), &[w1, w2])
+            .unwrap();
+        assert_eq!(gfx.writer().len(), len_after_f1);
+
+        // Removing w1 deletes only i=100000, leaving w2 (i=100001) intact.
+        gfx.sync_with_style((100, 30), Some(style_a), &[w2])
+            .unwrap();
+        let out2 = String::from_utf8(gfx.writer()[len_after_f1..].to_vec()).unwrap();
+        assert!(out2.contains("\x1b_Ga=d,d=I,i=100000,q=2\x1b\\"));
+        assert!(!out2.contains("i=100001"));
+
+        // Style change triggers clean re-transmission of w2 (deletes 100001, transmits 100002).
+        let len_after_f2 = gfx.writer().len();
+        gfx.sync_with_style((100, 30), Some(style_b), &[w2])
+            .unwrap();
+        let out3 = String::from_utf8(gfx.writer()[len_after_f2..].to_vec()).unwrap();
+        assert!(out3.contains("\x1b_Ga=d,d=I,i=100001,q=2\x1b\\"));
+        assert!(out3.contains("\x1b_Ga=T,f=32,s=80,v=64,i=100002,c=5,r=2,C=1,q=2"));
     }
 
     #[test]

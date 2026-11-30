@@ -1614,8 +1614,10 @@ impl<'a> PaneGraph<'a> {
             Role::Dim
         };
         let badge_role = if n.live { Role::Running } else { Role::Dim };
-        let glyph = if running && tick % 2 == 1 {
-            "⠿"
+        let spinner_glyph;
+        let glyph: &str = if running {
+            spinner_glyph = indicator(tick, true).to_string();
+            &spinner_glyph
         } else {
             status_glyph
         };
@@ -1703,6 +1705,13 @@ impl<'a> PaneGraph<'a> {
         let palette = mascot_agent_palette(mascot, v);
         let accent = palette.accent;
         let (status_glyph, status_word, status_color) = worker_status_badge(v.state);
+        let spinner_glyph;
+        let active_glyph: &str = if v.state == AgentState::Running {
+            spinner_glyph = indicator(self.i.tick, true).to_string();
+            &spinner_glyph
+        } else {
+            status_glyph
+        };
         let dashed = !n.live;
         let side = if n.live { "│" } else { "┆" };
         let interior = w.saturating_sub(2);
@@ -1741,7 +1750,7 @@ impl<'a> PaneGraph<'a> {
             let text_w = interior.saturating_sub(3);
             let short_name = abbreviate(&label, text_w);
             let mut m = LineBuilder::new();
-            m.fixed(" ").fixed(status_glyph).fixed(" ");
+            m.fixed(" ").fixed(active_glyph).fixed(" ");
             abbreviated_data(&mut m, &short_name);
             let mid = box_line(m, interior, side);
             let lines = [top, mid, bottom];
@@ -1793,7 +1802,7 @@ impl<'a> PaneGraph<'a> {
             let short_name = abbreviate(&label, text_w);
             let pad = " ".repeat(prefix_len);
             let mut m = LineBuilder::new();
-            m.fixed(&pad).fixed(status_glyph).fixed(" ");
+            m.fixed(&pad).fixed(active_glyph).fixed(" ");
             abbreviated_data(&mut m, &short_name);
             let mid = box_line(m, interior, side);
             let lines = [top, mid, bottom];
@@ -1830,14 +1839,21 @@ impl<'a> PaneGraph<'a> {
             };
             write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1, &mini);
             if x + 2 + MINI_BEE_WIDTH <= grid.cols && y + 2 <= grid.rows {
+                let frame = self.i.tick % 2;
                 let variant = match (mascot, v.state) {
-                    (MascotKind::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking0,
+                    (MascotKind::Bee, AgentState::Running) if frame == 0 => {
+                        SpriteVariant::MiniWorkerWorking0
+                    }
+                    (MascotKind::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking1,
                     (MascotKind::Bee, AgentState::Completed) => SpriteVariant::MiniWorkerWaiting,
                     (MascotKind::Bee, AgentState::Interrupted | AgentState::Unknown) => {
                         SpriteVariant::MiniWorkerStopped
                     }
-                    (MascotKind::Octopus, AgentState::Running) => {
+                    (MascotKind::Octopus, AgentState::Running) if frame == 0 => {
                         SpriteVariant::MiniOctopusWorking0
+                    }
+                    (MascotKind::Octopus, AgentState::Running) => {
+                        SpriteVariant::MiniOctopusWorking1
                     }
                     (MascotKind::Octopus, AgentState::Completed) => {
                         SpriteVariant::MiniOctopusWaiting
@@ -1888,7 +1904,7 @@ impl<'a> PaneGraph<'a> {
         let (top, glyph_col) = top_border(
             w,
             if title.is_empty() { &[] } else { &titles },
-            Some(status_glyph),
+            Some(active_glyph),
             dashed,
         );
         let bottom = bottom_border(w, dashed);

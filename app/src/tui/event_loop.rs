@@ -401,6 +401,7 @@ where
                     .with_color_override(color_override.clone());
             let suppress_pixel_sprites = gfx.as_deref().is_some_and(GfxSession::is_active);
             let mut viewport = (0u16, 0u16);
+            let mut frame_style = None;
             let mut sprite_placements = Vec::new();
             terminal
                 .draw(|term_frame| {
@@ -408,6 +409,7 @@ where
                     viewport = (area.width, area.height);
                     let frame = layout(&snapshot, area.width, area.height);
                     geometry = Geometry::from_frame(&frame);
+                    frame_style = Some((frame.text, frame.background));
                     if suppress_pixel_sprites {
                         sprite_placements = frame.graph.sprite_placements.clone();
                     }
@@ -420,7 +422,7 @@ where
                 } else {
                     sprite_placements.as_slice()
                 };
-                session.sync(viewport, placements)?;
+                session.sync_with_style(viewport, frame_style, placements)?;
             }
             draws += 1;
             if busy_now {
