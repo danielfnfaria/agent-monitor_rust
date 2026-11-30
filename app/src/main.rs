@@ -9,6 +9,7 @@ use app::tui::config::config_from_environment;
 use app::tui::cpu_meter::Meter;
 use app::tui::event_loop::{self, Parameters};
 use app::tui::frame::{reset_slow_path_counter, strings_on_slow_path};
+use app::tui::term_gfx::GfxSession;
 use app::tui::terminal::{Guard, RealEnvironment, install_panic_hook, install_signal_handlers};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -212,18 +213,20 @@ fn panel(target: &Target, statistics: bool) -> Result<u8, Failure> {
             Terminal::new(CrosstermBackend::new(io::stdout())).map_err(terminal_failure)?;
         let mut environment = RealEnvironment::new();
         let mut meter = Meter::of_process();
+        let mut gfx = GfxSession::detect(io::stdout());
         // The statistics window starts here: the history load and the opening
         // of the terminal have already passed and do not enter the steady state.
         reset_slow_path_counter();
         let cpu_start = process_cpu_time();
         let start = Instant::now();
-        let loop_output = event_loop::run(
+        let loop_output = event_loop::run_with_gfx(
             &mut terminal,
             &mut environment,
             &mut poller,
             &mut observer,
             &mut meter,
             &parameters,
+            Some(&mut gfx),
         )
         .map_err(terminal_failure)?;
         let window = start.elapsed();

@@ -57,12 +57,28 @@ pub fn write_restore(writer: &mut impl Write) -> io::Result<()> {
 /// The real terminal is in panel mode (alternate screen and raw) and has not been
 /// restored yet. It is what the `panic hook` consults: it does not have the guard at hand.
 static PANEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True once Kitty Graphics Protocol images/placements have been emitted on the
+/// real terminal so panic/signal cleanup deletes them before leaving alt-screen.
+static KITTY_GFX_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Marks that Kitty Graphics Protocol images/placements have been emitted.
+pub fn mark_kitty_gfx_active() {
+    KITTY_GFX_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// Clears the Kitty Graphics Protocol active flag after explicit cleanup.
+pub fn clear_kitty_gfx_active() {
+    KITTY_GFX_ACTIVE.store(false, Ordering::SeqCst);
+}
 
 /// Restores the **real** terminal if the panel took it; idempotent. Errors are
 /// swallowed: here we only try our best, in a panic context.
 pub fn restore_real_terminal() {
     if PANEL_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut out = io::stdout();
+        if KITTY_GFX_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+        }
         let _ = write_restore(&mut out);
         let _ = disable_raw_mode();
     }

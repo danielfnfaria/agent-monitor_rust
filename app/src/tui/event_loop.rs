@@ -22,9 +22,10 @@ use super::config::{MAX_FRAME_RATE, MIN_FRAME_RATE};
 use super::console::{self, Console, Effect};
 use super::cpu_meter::{Meter, indicator_text};
 use super::divider::{Divider, Geometry, Gesture, LIMITS};
-use super::draw::draw;
+use super::draw::draw_with_gfx;
 use super::keys::{Action, Input as KeyInput, step};
 use super::layout::{LogAnchor, Snapshot, View, layout};
+use super::term_gfx::GfxSession;
 use super::theme::Theme;
 use crate::observer::Observer;
 use crate::polling::Poller;
@@ -296,6 +297,34 @@ where
     A: Environment,
     L: FnMut() -> Option<Duration>,
 {
+    run_with_gfx::<B, A, L, io::Sink>(
+        terminal,
+        environment,
+        poller,
+        observer,
+        meter,
+        parameters,
+        None,
+    )
+}
+
+/// Runs the panel with an optional inline terminal graphics session (`Kitty` / `iTerm2`).
+pub fn run_with_gfx<B, A, L, W>(
+    terminal: &mut Terminal<B>,
+    environment: &mut A,
+    poller: &mut Poller,
+    observer: &mut Observer,
+    meter: &mut Meter<L>,
+    parameters: &Parameters,
+    mut gfx: Option<&mut GfxSession<W>>,
+) -> io::Result<Outcome>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    A: Environment,
+    L: FnMut() -> Option<Duration>,
+    W: io::Write,
+{
     let mut policy = Policy::new(parameters.frame_rate);
     let mut view = View::default();
     let mut draws = 0u64;
@@ -318,6 +347,9 @@ where
 
     loop {
         if let Some(signal) = environment.signal() {
+            if let Some(session) = gfx.as_deref_mut() {
+                let _ = session.clear_all();
+            }
             if let (since, Some(was)) = previous {
                 charge(&mut busy, &mut idle, was, since, environment.now());
             }
@@ -367,14 +399,29 @@ where
                     .with_graph_height(divider.chosen())
                     .with_console(console.clone())
                     .with_color_override(color_override.clone());
+            let suppress_pixel_sprites = gfx.as_deref().is_some_and(GfxSession::is_active);
+            let mut viewport = (0u16, 0u16);
+            let mut sprite_placements = Vec::new();
             terminal
                 .draw(|term_frame| {
                     let area = term_frame.area();
+                    viewport = (area.width, area.height);
                     let frame = layout(&snapshot, area.width, area.height);
                     geometry = Geometry::from_frame(&frame);
-                    draw(term_frame, &frame);
+                    if suppress_pixel_sprites {
+                        sprite_placements = frame.graph.sprite_placements.clone();
+                    }
+                    draw_with_gfx(term_frame, &frame, suppress_pixel_sprites);
                 })
                 .map_err(draw_error)?;
+            if let Some(session) = gfx.as_deref_mut() {
+                let placements = if view.help {
+                    &[][..]
+                } else {
+                    sprite_placements.as_slice()
+                };
+                session.sync(viewport, placements)?;
+            }
             draws += 1;
             if busy_now {
                 busy.draws += 1;
@@ -446,6 +493,9 @@ where
                 }
             }
             if quit {
+                if let Some(session) = gfx.as_deref_mut() {
+                    let _ = session.clear_all();
+                }
                 charge(
                     &mut busy,
                     &mut idle,

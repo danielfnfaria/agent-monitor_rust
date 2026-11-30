@@ -6,13 +6,14 @@
 mod common;
 
 use app::tui::console::Console;
-use app::tui::draw::draw;
+use app::tui::draw::{draw, draw_with_gfx};
 use app::tui::frame::{Frame, Region, graphemes_with_width, width_by_grapheme};
 use app::tui::graph::{FrameNode, Shape, Stage};
 use app::tui::layout::{MainSession, Snapshot, View, layout, layout_with_stage};
 use app::tui::swarm_art::{
-    CROWN_BRIGHT, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT, SPRITE_WIDTH, STOPPED_COLOR,
-    WORKING_GREEN, effective_worker_palette, is_swarm_session, worker_palette,
+    CROWN_BRIGHT, MINI_BEE_WIDTH, PaletteKey, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT,
+    SPRITE_WIDTH, STOPPED_COLOR, SpriteVariant, WORKING_GREEN, effective_worker_palette,
+    is_swarm_session, worker_palette,
 };
 use app::tui::theme::{Role, Theme};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -248,6 +249,14 @@ fn assert_frame_geometry(frame: &Frame) {
         assert!(
             p.x < frame.width && p.y < frame.height,
             "pixel cell out of bounds: {p:?} for {}x{}",
+            frame.width,
+            frame.height
+        );
+    }
+    for sp in &frame.graph.sprite_placements {
+        assert!(
+            sp.col + sp.cols <= frame.width && sp.row + sp.rows <= frame.height,
+            "sprite placement out of bounds: {sp:?} for {}x{}",
             frame.width,
             frame.height
         );
@@ -1427,4 +1436,194 @@ fn advisor_keeps_main_session_and_coordinator_at_identical_5_row_height() {
     assert!(coord_joined.contains("advisor:"), "{coord_joined}");
     assert!(coord_joined.contains("gem-4-pro"), "{coord_joined}");
     assert!(coord_joined.contains("effort:"), "{coord_joined}");
+}
+
+#[test]
+fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression() {
+    // 1. Non-Swarm sessions emit zero sprite placements.
+    let claude = build_snapshot(
+        Some(SessionPlatform::ClaudeCode),
+        true,
+        None,
+        &[NodeSpec {
+            id: "a1",
+            parent: None,
+            kind: Some("Explore"),
+            description: Some("scan"),
+            model: Some("claude-sonnet-4-6"),
+            state: WorkerState::Working,
+        }],
+        Vec::new(),
+    );
+    assert!(layout(&claude, 120, 30).graph.sprite_placements.is_empty());
+
+    let ag_non_swarm = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        None,
+        &[NodeSpec {
+            id: "a2",
+            parent: None,
+            kind: Some("Explore"),
+            description: Some("scan"),
+            model: Some("gemini-4-neon"),
+            state: WorkerState::Working,
+        }],
+        Vec::new(),
+    );
+    assert!(
+        layout(&ag_non_swarm, 120, 30)
+            .graph
+            .sprite_placements
+            .is_empty()
+    );
+
+    // 2. Swarm dual-pane: QueenWorking0 / QueenWorking1 vs QueenWaiting + worker variants + exact offsets.
+    let busy_snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        None,
+        &[
+            NodeSpec {
+                id: "w-work",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("swarm-align-dev"),
+                model: Some("gemini-4-hydrogen-high"),
+                state: WorkerState::Working,
+            },
+            NodeSpec {
+                id: "w-wait",
+                parent: None,
+                kind: Some("swarm"),
+                description: Some("monitor"),
+                model: Some("gemini-4-hydrogen-high"),
+                state: WorkerState::Waiting,
+            },
+        ],
+        Vec::new(),
+    );
+    let f_tick0 = layout(&busy_snap, 140, 30);
+    assert_frame_geometry(&f_tick0);
+    let root = f_tick0.graph.root.expect("root");
+    let queen_p = f_tick0
+        .graph
+        .sprite_placements
+        .iter()
+        .find(|p| p.sprite.palette == PaletteKey::Queen)
+        .expect("queen placement");
+    assert_eq!(queen_p.col, root.x + 2);
+    assert_eq!(queen_p.row, root.y + 1);
+    assert_eq!(queen_p.cols, SPRITE_WIDTH as u16);
+    assert_eq!(queen_p.rows, SPRITE_HEIGHT as u16);
+    assert_eq!(queen_p.sprite.variant, SpriteVariant::QueenWorking0);
+
+    let f_tick1 = layout(&busy_snap.clone().with_tick(1), 140, 30);
+    let queen_p1 = f_tick1
+        .graph
+        .sprite_placements
+        .iter()
+        .find(|p| p.sprite.palette == PaletteKey::Queen)
+        .expect("queen placement tick 1");
+    assert_eq!(queen_p1.sprite.variant, SpriteVariant::QueenWorking1);
+
+    let worker_working = f_tick0
+        .graph
+        .sprite_placements
+        .iter()
+        .find(|p| p.sprite.variant == SpriteVariant::WorkerWorking0)
+        .expect("working worker placement");
+    assert_eq!(
+        worker_working.sprite.palette,
+        PaletteKey::for_worker("swarm-align-dev", domain::AgentState::Running)
+    );
+    let working_node = f_tick0
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id.as_str() == "w-work")
+        .expect("working node");
+    assert_eq!(worker_working.col, working_node.area.x + 2);
+    assert_eq!(worker_working.row, working_node.area.y + 1);
+
+    // Idle coordinator emits QueenWaiting.
+    let idle_snap = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        false,
+        None,
+        &[NodeSpec {
+            id: "w-wait",
+            parent: None,
+            kind: Some("swarm"),
+            description: Some("monitor"),
+            model: Some("gemini-4-hydrogen-high"),
+            state: WorkerState::Waiting,
+        }],
+        Vec::new(),
+    );
+    let idle_frame = layout(&idle_snap, 140, 30);
+    assert_frame_geometry(&idle_frame);
+    let idle_queen = idle_frame
+        .graph
+        .sprite_placements
+        .iter()
+        .find(|p| p.sprite.palette == PaletteKey::Queen)
+        .expect("idle queen placement");
+    assert_eq!(idle_queen.sprite.variant, SpriteVariant::QueenWaiting);
+    let idle_worker = idle_frame
+        .graph
+        .sprite_placements
+        .iter()
+        .find(|p| p.sprite.palette != PaletteKey::Queen)
+        .expect("idle worker placement");
+    assert_eq!(idle_worker.sprite.variant, SpriteVariant::WorkerWaiting);
+
+    // 3. Degradation stages: NoName uses 2x1 mini sprites; DescriptionOnly/Mark omit worker sprites.
+    let f_noname = layout_with_stage(&idle_snap, 140, 30, Some(Stage::NoName));
+    assert_frame_geometry(&f_noname);
+    let mini_worker = f_noname
+        .graph
+        .sprite_placements
+        .iter()
+        .find(|p| p.sprite.palette != PaletteKey::Queen)
+        .expect("mini worker in NoName");
+    assert_eq!(mini_worker.cols, MINI_BEE_WIDTH as u16);
+    assert_eq!(mini_worker.rows, 1);
+    assert_eq!(mini_worker.sprite.variant, SpriteVariant::MiniWorkerWaiting);
+
+    let f_desc = layout_with_stage(&idle_snap, 140, 30, Some(Stage::DescriptionOnly));
+    assert!(
+        f_desc
+            .graph
+            .sprite_placements
+            .iter()
+            .all(|p| p.sprite.palette == PaletteKey::Queen)
+    );
+    let f_mark = layout_with_stage(&idle_snap, 140, 30, Some(Stage::Mark));
+    assert!(
+        f_mark
+            .graph
+            .sprite_placements
+            .iter()
+            .all(|p| p.sprite.palette == PaletteKey::Queen)
+    );
+
+    // 4. draw_with_gfx(..., true) clears placement cells to space `' '` so half-blocks never bleed.
+    let mut term = Terminal::new(TestBackend::new(f_tick0.width, f_tick0.height)).expect("term");
+    term.draw(|tf| draw_with_gfx(tf, &f_tick0, true))
+        .expect("draw_with_gfx");
+    let buf = term.backend().buffer();
+    for sp in &f_tick0.graph.sprite_placements {
+        for r in 0..sp.rows {
+            for c in 0..sp.cols {
+                assert_eq!(
+                    buf[(sp.col + c, sp.row + r)].symbol(),
+                    " ",
+                    "expected space under suppressed sprite cell at ({}, {})",
+                    sp.col + c,
+                    sp.row + r
+                );
+            }
+        }
+    }
 }

@@ -13,6 +13,18 @@ use ratatui::style::{Modifier, Style};
 
 /// Draws the frame into the buffer, from the top-left corner of `area`.
 pub fn draw_into_buffer(buf: &mut Buffer, area: Rect, q: &Frame) {
+    draw_into_buffer_with_gfx(buf, area, q, false);
+}
+
+/// Draws the frame into the buffer, optionally suppressing half-block pixel
+/// sprites and clearing sprite placement cells to spaces when an HD graphics
+/// protocol (`Kitty` / `iTerm2`) renders them out-of-band.
+pub fn draw_into_buffer_with_gfx(
+    buf: &mut Buffer,
+    area: Rect,
+    q: &Frame,
+    suppress_pixel_sprites: bool,
+) {
     let base = Style::default().fg(q.text).bg(q.background);
     buf.set_style(area, base);
     if let Some(m) = q.outline {
@@ -45,15 +57,35 @@ pub fn draw_into_buffer(buf: &mut Buffer, area: Rect, q: &Frame) {
         }
         buf.set_style(rectangle, style);
     }
-    // Half-block pixel-art cells (Antigravity Swarm bee sprites): explicit fg and optional bg.
-    for p in &q.graph.pixel_cells {
-        let x = area.x.saturating_add(p.x);
-        let y = area.y.saturating_add(p.y);
-        if x < area.right() && y < area.bottom() {
-            let c = &mut buf[(x, y)];
-            c.set_fg(p.fg);
-            if let Some(bg) = p.bg {
-                c.set_bg(bg);
+    if suppress_pixel_sprites {
+        for sp in &q.graph.sprite_placements {
+            for r in 0..sp.rows {
+                let y = area.y.saturating_add(sp.row).saturating_add(r);
+                if y >= area.bottom() {
+                    break;
+                }
+                for c in 0..sp.cols {
+                    let x = area.x.saturating_add(sp.col).saturating_add(c);
+                    if x >= area.right() {
+                        break;
+                    }
+                    let cell = &mut buf[(x, y)];
+                    cell.set_char(' ');
+                    cell.set_style(base);
+                }
+            }
+        }
+    } else {
+        // Half-block pixel-art cells (Antigravity Swarm bee sprites): explicit fg and optional bg.
+        for p in &q.graph.pixel_cells {
+            let x = area.x.saturating_add(p.x);
+            let y = area.y.saturating_add(p.y);
+            if x < area.right() && y < area.bottom() {
+                let c = &mut buf[(x, y)];
+                c.set_fg(p.fg);
+                if let Some(bg) = p.bg {
+                    c.set_bg(bg);
+                }
             }
         }
     }
@@ -97,6 +129,13 @@ fn cut_to_cells(text: &str, max: usize) -> &str {
 pub fn draw(frame: &mut TerminalFrame, q: &Frame) {
     let area = frame.area();
     draw_into_buffer(frame.buffer_mut(), area, q);
+}
+
+/// Draws the frame filling the whole `Frame`, optionally suppressing half-block
+/// pixel sprites when HD terminal graphics are active.
+pub fn draw_with_gfx(frame: &mut TerminalFrame, q: &Frame, suppress_pixel_sprites: bool) {
+    let area = frame.area();
+    draw_into_buffer_with_gfx(frame.buffer_mut(), area, q, suppress_pixel_sprites);
 }
 
 /// Outer outline: rounded corners and a plain stroke, closed on all four borders.

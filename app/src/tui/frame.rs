@@ -135,6 +135,10 @@ impl Frame {
             p.x += dx;
             p.y += dy;
         }
+        for s in &mut self.graph.sprite_placements {
+            s.col += dx;
+            s.row += dy;
+        }
     }
 
     /// All the frame's highlights, from all regions.

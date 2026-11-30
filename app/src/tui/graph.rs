@@ -14,9 +14,10 @@ use super::frame::{
 };
 use super::layout::{MainSession, Snapshot, abbreviate_model, indicator};
 use super::swarm_art::{
-    BeeKind, CROWN_BRIGHT, MINI_BEE_WIDTH, PixelCell, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT,
-    SPRITE_WIDTH, SpriteGlyph, WORKING_GREEN, effective_worker_palette, is_swarm_session,
-    is_swarm_worker, render_bee, render_mini_bee, worker_label, worker_status_badge,
+    BeeKind, CROWN_BRIGHT, MINI_BEE_WIDTH, PaletteKey, PixelCell, QUEEN_PALETTE, SLEEP_MUTED,
+    SPRITE_HEIGHT, SPRITE_WIDTH, SpriteGlyph, SpriteKey, SpritePlacement, SpriteVariant,
+    WORKING_GREEN, effective_worker_palette, is_swarm_session, is_swarm_worker, render_bee,
+    render_mini_bee, worker_label, worker_status_badge,
 };
 use super::theme::{Family, Role};
 use domain::{AgentId, AgentState, AgentView, Parent, Tree};
@@ -166,6 +167,9 @@ pub struct GraphInfo {
     /// Per-cell RGB foreground/background pairs for half-block pixel-art sprites
     /// (populated only in Antigravity Swarm sessions).
     pub pixel_cells: Vec<PixelCell>,
+    /// Screen-space bounding boxes and sprite keys for HD terminal graphics
+    /// (populated only in Antigravity Swarm sessions; rasterized lazily).
+    pub sprite_placements: Vec<SpritePlacement>,
     /// `(stage, hidden)` of each positioned stage: the chosen one is the one with the fewest
     /// hidden and, on a tie, the least degraded.
     pub candidates: Vec<(Stage, usize)>,
@@ -709,6 +713,7 @@ impl<'a> PaneGraph<'a> {
         let mut grid = Grid::new(cols, rows);
         let mut highlights: Vec<Highlight> = Vec::new();
         let mut pixel_cells: Vec<PixelCell> = Vec::new();
+        let mut sprite_placements: Vec<SpritePlacement> = Vec::new();
 
         // Compute root height up front so `positions` places children relative to it.
         let (standard_root, rh) = if self.swarm {
@@ -734,6 +739,7 @@ impl<'a> PaneGraph<'a> {
                 &mut grid,
                 &mut highlights,
                 &mut pixel_cells,
+                &mut sprite_placements,
                 root_w,
                 pos.root_y,
                 rh,
@@ -833,6 +839,7 @@ impl<'a> PaneGraph<'a> {
                     &mut grid,
                     &mut highlights,
                     &mut pixel_cells,
+                    &mut sprite_placements,
                 );
             } else if self.swarm && stage == Stage::Full {
                 self.draw_swarm_helper_full_node(n, x, y, w, screen_y, &mut grid, &mut highlights);
@@ -1052,6 +1059,7 @@ impl<'a> PaneGraph<'a> {
             nodes: nodes_info,
             highlights,
             pixel_cells,
+            sprite_placements,
             candidates,
             indicator: drew_indicator,
         };
@@ -1070,6 +1078,7 @@ impl<'a> PaneGraph<'a> {
         grid: &mut Grid,
         highlights: &mut Vec<Highlight>,
         pixel_cells: &mut Vec<PixelCell>,
+        sprite_placements: &mut Vec<SpritePlacement>,
         width: usize,
         root_y: usize,
         rh: usize,
@@ -1349,7 +1358,7 @@ impl<'a> PaneGraph<'a> {
             }
         }
 
-        // Overlay pixel-art Queen Bee sprite (full 7x3 or compact 2-cell mini-queen).
+        // Overlay pixel-art Queen Bee sprite (full 5x2 or compact 2-cell mini-queen).
         if let Some(col0) = sprite_start_col {
             let sprite = render_bee(
                 BeeKind::Queen {
@@ -1370,6 +1379,41 @@ impl<'a> PaneGraph<'a> {
                     );
                 }
             }
+            if rh >= 3
+                && col0 + SPRITE_WIDTH <= grid.cols
+                && root_y + 1 + SPRITE_HEIGHT <= grid.rows
+            {
+                let variant = if s.busy {
+                    if self.i.tick % 2 == 0 {
+                        SpriteVariant::QueenWorking0
+                    } else {
+                        SpriteVariant::QueenWorking1
+                    }
+                } else {
+                    SpriteVariant::QueenWaiting
+                };
+                sprite_placements.push(SpritePlacement {
+                    col: col0 as u16,
+                    row: screen_y + (root_y + 1) as u16,
+                    cols: SPRITE_WIDTH as u16,
+                    rows: SPRITE_HEIGHT as u16,
+                    sprite: SpriteKey {
+                        variant,
+                        palette: PaletteKey::Queen,
+                    },
+                });
+            } else if rh == 2 && col0 + MINI_BEE_WIDTH <= grid.cols && root_y + 2 <= grid.rows {
+                sprite_placements.push(SpritePlacement {
+                    col: col0 as u16,
+                    row: screen_y + (root_y + 1) as u16,
+                    cols: MINI_BEE_WIDTH as u16,
+                    rows: 1,
+                    sprite: SpriteKey {
+                        variant: SpriteVariant::MiniQueen,
+                        palette: PaletteKey::Queen,
+                    },
+                });
+            }
         } else if rh > 1 {
             let mini = render_mini_bee(
                 BeeKind::Queen {
@@ -1379,6 +1423,18 @@ impl<'a> PaneGraph<'a> {
                 QUEEN_PALETTE,
             );
             write_sprite_row(grid, pixel_cells, screen_y, 2, root_y + 1, &mini);
+            if 2 + MINI_BEE_WIDTH <= grid.cols && root_y + 2 <= grid.rows {
+                sprite_placements.push(SpritePlacement {
+                    col: 2,
+                    row: screen_y + (root_y + 1) as u16,
+                    cols: MINI_BEE_WIDTH as u16,
+                    rows: 1,
+                    sprite: SpriteKey {
+                        variant: SpriteVariant::MiniQueen,
+                        palette: PaletteKey::Queen,
+                    },
+                });
+            }
         }
     }
 
@@ -1397,6 +1453,7 @@ impl<'a> PaneGraph<'a> {
         grid: &mut Grid,
         highlights: &mut Vec<Highlight>,
         pixel_cells: &mut Vec<PixelCell>,
+        sprite_placements: &mut Vec<SpritePlacement>,
     ) {
         let v = n.v;
         let label = worker_label(v);
@@ -1504,6 +1561,25 @@ impl<'a> PaneGraph<'a> {
                 palette,
             );
             write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1, &mini);
+            if x + 2 + MINI_BEE_WIDTH <= grid.cols && y + 2 <= grid.rows {
+                let variant = match v.state {
+                    AgentState::Running => SpriteVariant::MiniWorkerWorking,
+                    AgentState::Completed => SpriteVariant::MiniWorkerWaiting,
+                    AgentState::Interrupted | AgentState::Unknown => {
+                        SpriteVariant::MiniWorkerStopped
+                    }
+                };
+                sprite_placements.push(SpritePlacement {
+                    col: (x + 2) as u16,
+                    row: screen_y + (y + 1) as u16,
+                    cols: MINI_BEE_WIDTH as u16,
+                    rows: 1,
+                    sprite: SpriteKey {
+                        variant,
+                        palette: PaletteKey::for_worker(&label, v.state),
+                    },
+                });
+            }
             let status_col = x + 1 + prefix_len;
             push_highlight(
                 highlights,
@@ -1642,6 +1718,29 @@ impl<'a> PaneGraph<'a> {
         );
         for (r, row_glyphs) in sprite.iter().enumerate() {
             write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1 + r, row_glyphs);
+        }
+        if x + 2 + SPRITE_WIDTH <= grid.cols && y + 1 + SPRITE_HEIGHT <= grid.rows {
+            let variant = match v.state {
+                AgentState::Running => {
+                    if self.i.tick % 2 == 0 {
+                        SpriteVariant::WorkerWorking0
+                    } else {
+                        SpriteVariant::WorkerWorking1
+                    }
+                }
+                AgentState::Completed => SpriteVariant::WorkerWaiting,
+                AgentState::Interrupted | AgentState::Unknown => SpriteVariant::WorkerStopped,
+            };
+            sprite_placements.push(SpritePlacement {
+                col: (x + 2) as u16,
+                row: screen_y + (y + 1) as u16,
+                cols: SPRITE_WIDTH as u16,
+                rows: SPRITE_HEIGHT as u16,
+                sprite: SpriteKey {
+                    variant,
+                    palette: PaletteKey::for_worker(&label, v.state),
+                },
+            });
         }
     }
 
@@ -2145,6 +2244,9 @@ fn shift_composition_down(comp: &mut Composition, delta: usize) {
     for p in &mut comp.info.pixel_cells {
         p.y += dy;
     }
+    for s in &mut comp.info.sprite_placements {
+        s.row += dy;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2242,6 +2344,9 @@ fn compose_dual(
     for p in &mut right_comp.info.pixel_cells {
         p.x += x_offset;
     }
+    for s in &mut right_comp.info.sprite_placements {
+        s.col += x_offset;
+    }
 
     let mut nodes = left_comp.info.nodes;
     nodes.extend(right_comp.info.nodes);
@@ -2262,6 +2367,7 @@ fn compose_dual(
         nodes,
         highlights,
         pixel_cells: right_comp.info.pixel_cells,
+        sprite_placements: right_comp.info.sprite_placements,
         candidates: right_comp.info.candidates,
         indicator: left_comp.info.indicator || right_comp.info.indicator,
     };

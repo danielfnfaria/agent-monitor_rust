@@ -503,6 +503,549 @@ pub fn worker_status_badge(state: AgentState) -> (&'static str, &'static str, Co
     }
 }
 
+// ---------------------------------------------------------------------------
+// High-definition RGBA sprites (20x16 -> 80x64, mini 8x8 -> 32x32)
+// ---------------------------------------------------------------------------
+
+/// Nearest-neighbor upscale factor for crisp Retina/HiDPI pixel edges.
+pub const HD_SCALE: u32 = 4;
+/// Logical dimensions of a full `5x2` bee sprite.
+pub const HD_LOGICAL_WIDTH: usize = 20;
+pub const HD_LOGICAL_HEIGHT: usize = 16;
+/// Rasterized RGBA dimensions of a full `5x2` bee sprite (`80x64`).
+pub const HD_PIXEL_WIDTH: u32 = (HD_LOGICAL_WIDTH as u32) * HD_SCALE;
+pub const HD_PIXEL_HEIGHT: u32 = (HD_LOGICAL_HEIGHT as u32) * HD_SCALE;
+/// Logical dimensions of a compact `2x1` mini-bee sprite.
+pub const MINI_LOGICAL_SIZE: usize = 8;
+/// Rasterized RGBA dimensions of a compact `2x1` mini-bee sprite (`32x32`).
+pub const MINI_PIXEL_SIZE: u32 = (MINI_LOGICAL_SIZE as u32) * HD_SCALE;
+
+/// Coral-ruby center gem accent on the Queen Bee's crown.
+const CROWN_RUBY_RGBA: [u8; 4] = [0xFF, 0x6B, 0x4A, 0xFF];
+/// Rosy blush cheek accent.
+const BLUSH_RGBA: [u8; 4] = [0xFF, 0x7A, 0x8A, 0xFF];
+/// Pure white 1x1 eye highlight glint.
+const EYE_GLINT_RGBA: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+/// Translucent cloud-wing tones (pure white -> pale icy blue -> sky -> slate edge).
+const CLOUD_WING_0: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xF2];
+const CLOUD_WING_1: [u8; 4] = [0xE2, 0xEE, 0xFF, 0xE2];
+const CLOUD_WING_2: [u8; 4] = [0xB8, 0xD0, 0xF0, 0xD0];
+const CLOUD_WING_3: [u8; 4] = [0x8D, 0xA8, 0xCC, 0xBC];
+
+/// Specific bee animation/pose variant for HD terminal graphics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpriteVariant {
+    QueenWorking0,
+    QueenWorking1,
+    QueenWaiting,
+    WorkerWorking0,
+    WorkerWorking1,
+    WorkerWaiting,
+    WorkerStopped,
+    MiniQueen,
+    MiniWorkerWorking,
+    MiniWorkerWaiting,
+    MiniWorkerStopped,
+}
+
+impl SpriteVariant {
+    /// Stable slot index (`0..11`) used to derive collision-free Kitty image IDs.
+    pub const fn slot_index(self) -> u32 {
+        match self {
+            Self::QueenWorking0 => 0,
+            Self::QueenWorking1 => 1,
+            Self::QueenWaiting => 2,
+            Self::WorkerWorking0 => 3,
+            Self::WorkerWorking1 => 4,
+            Self::WorkerWaiting => 5,
+            Self::WorkerStopped => 6,
+            Self::MiniQueen => 7,
+            Self::MiniWorkerWorking => 8,
+            Self::MiniWorkerWaiting => 9,
+            Self::MiniWorkerStopped => 10,
+        }
+    }
+
+    pub const fn is_mini(self) -> bool {
+        matches!(
+            self,
+            Self::MiniQueen
+                | Self::MiniWorkerWorking
+                | Self::MiniWorkerWaiting
+                | Self::MiniWorkerStopped
+        )
+    }
+}
+
+/// Lifecycle brightness/saturation modifier for a worker palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaletteTone {
+    Vibrant,
+    Muted,
+    Dimmed,
+}
+
+impl PaletteTone {
+    pub const fn from_state(state: AgentState) -> Self {
+        match state {
+            AgentState::Running | AgentState::Completed => Self::Vibrant,
+            AgentState::Unknown => Self::Muted,
+            AgentState::Interrupted => Self::Dimmed,
+        }
+    }
+
+    const fn slot_offset(self) -> u32 {
+        match self {
+            Self::Vibrant => 0,
+            Self::Muted => 1,
+            Self::Dimmed => 2,
+        }
+    }
+}
+
+/// Compact, hashable palette identifier for caching HD sprites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaletteKey {
+    Queen,
+    Worker { index: u8, tone: PaletteTone },
+}
+
+impl PaletteKey {
+    pub fn for_worker(name: &str, state: AgentState) -> Self {
+        Self::Worker {
+            index: worker_palette_index(name) as u8,
+            tone: PaletteTone::from_state(state),
+        }
+    }
+
+    /// Stable palette index (`0..=24`) used to derive collision-free Kitty image IDs.
+    pub const fn slot_index(self) -> u32 {
+        match self {
+            Self::Queen => 0,
+            Self::Worker { index, tone } => 1 + (index as u32) * 3 + tone.slot_offset(),
+        }
+    }
+
+    /// Resolves the five-shade [`BeePalette`] represented by this key.
+    pub const fn resolve(self) -> BeePalette {
+        match self {
+            Self::Queen => QUEEN_PALETTE,
+            Self::Worker { index, tone } => {
+                let base = WORKER_PALETTES[(index as usize) % WORKER_PALETTES.len()];
+                match tone {
+                    PaletteTone::Vibrant => base,
+                    PaletteTone::Muted => desaturate_palette(base, 50, 75),
+                    PaletteTone::Dimmed => desaturate_palette(base, 25, 55),
+                }
+            }
+        }
+    }
+}
+
+/// Unique key identifying one rasterized HD sprite image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SpriteKey {
+    pub variant: SpriteVariant,
+    pub palette: PaletteKey,
+}
+
+/// Screen-space placement for an HD bee sprite, computed purely during `layout()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpritePlacement {
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub sprite: SpriteKey,
+}
+
+/// Rasterized RGBA8888 image ready for upload or PNG encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RasterizedSprite {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HdPx {
+    Empty,
+    Light,
+    Body,
+    Shade,
+    Stripe,
+    Eye,
+    Glint,
+    Blush,
+    Wing0,
+    Wing1,
+    Wing2,
+    Wing3,
+    CrownBright,
+    CrownDark,
+    CrownRuby,
+    SleepZ,
+}
+
+const fn color_to_rgba(color: Color, alpha: u8) -> [u8; 4] {
+    match color {
+        Color::Rgb(r, g, b) => [r, g, b, alpha],
+        _ => [0, 0, 0, alpha],
+    }
+}
+
+const fn resolve_hd_px(px: HdPx, palette: BeePalette, muted_wing: bool) -> [u8; 4] {
+    match px {
+        HdPx::Empty => [0, 0, 0, 0],
+        HdPx::Light => color_to_rgba(palette.light, 0xFF),
+        HdPx::Body => color_to_rgba(palette.body, 0xFF),
+        HdPx::Shade => color_to_rgba(palette.shade, 0xFF),
+        HdPx::Stripe => color_to_rgba(palette.stripe, 0xFF),
+        HdPx::Eye => color_to_rgba(EYE_DARK, 0xFF),
+        HdPx::Glint => EYE_GLINT_RGBA,
+        HdPx::Blush => BLUSH_RGBA,
+        HdPx::Wing0 => {
+            if muted_wing {
+                color_to_rgba(WING_MUTED_LIGHT, 0xD8)
+            } else {
+                CLOUD_WING_0
+            }
+        }
+        HdPx::Wing1 => {
+            if muted_wing {
+                color_to_rgba(WING_MUTED_LIGHT, 0xD0)
+            } else {
+                CLOUD_WING_1
+            }
+        }
+        HdPx::Wing2 => {
+            if muted_wing {
+                color_to_rgba(WING_MUTED_SHADE, 0xC8)
+            } else {
+                CLOUD_WING_2
+            }
+        }
+        HdPx::Wing3 => {
+            if muted_wing {
+                color_to_rgba(WING_MUTED_SHADE, 0xB8)
+            } else {
+                CLOUD_WING_3
+            }
+        }
+        HdPx::CrownBright => color_to_rgba(CROWN_BRIGHT, 0xFF),
+        HdPx::CrownDark => color_to_rgba(CROWN_DARK, 0xFF),
+        HdPx::CrownRuby => CROWN_RUBY_RGBA,
+        HdPx::SleepZ => color_to_rgba(SLEEP_MUTED, 0xFF),
+    }
+}
+
+mod hd_grids {
+    use super::{
+        HD_LOGICAL_HEIGHT, HD_LOGICAL_WIDTH, HdPx,
+        HdPx::{
+            Blush as R, Body as B, CrownBright as C, CrownDark as K, CrownRuby as J, Empty as O,
+            Eye as E, Glint as G, Light as L, Shade as D, SleepZ as Z, Stripe as S, Wing0 as W0,
+            Wing1 as W1, Wing2 as W2, Wing3 as W3,
+        },
+        MINI_LOGICAL_SIZE,
+    };
+
+    pub(super) type HdGrid = [[HdPx; HD_LOGICAL_WIDTH]; HD_LOGICAL_HEIGHT];
+    pub(super) type MiniHdGrid = [[HdPx; MINI_LOGICAL_SIZE]; MINI_LOGICAL_SIZE];
+
+    /// Base chubby left-facing bee body on a `20x16` logical grid (`x=3..18, y=5..14`).
+    const fn base_bee_grid() -> HdGrid {
+        [
+            [O; HD_LOGICAL_WIDTH],
+            [O; HD_LOGICAL_WIDTH],
+            [O; HD_LOGICAL_WIDTH],
+            [O; HD_LOGICAL_WIDTH],
+            [O; HD_LOGICAL_WIDTH],
+            [O, O, O, O, O, O, S, S, S, S, S, S, S, S, S, O, O, O, O, O],
+            [O, O, O, O, O, S, L, L, S, S, L, L, S, S, B, S, O, O, O, O],
+            [O, O, O, O, S, L, L, L, S, S, L, L, S, S, B, B, S, O, O, O],
+            [O, O, O, S, L, G, E, L, S, S, B, B, S, S, B, B, S, O, O, O],
+            [O, O, O, S, B, E, E, B, S, S, B, B, S, S, B, B, S, S, S, O],
+            [O, O, O, S, B, R, R, B, S, S, B, B, S, S, D, D, S, O, O, O],
+            [O, O, O, O, S, B, D, D, S, S, D, D, S, S, D, S, O, O, O, O],
+            [O, O, O, O, O, S, D, D, S, S, D, D, S, S, S, O, O, O, O, O],
+            [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+            [O, O, O, O, O, O, O, S, O, O, O, S, O, O, O, O, O, O, O, O],
+            [O; HD_LOGICAL_WIDTH],
+        ]
+    }
+
+    const fn overlay_queen_crown(mut g: HdGrid) -> HdGrid {
+        g[2][5] = C;
+        g[2][7] = C;
+        g[2][9] = C;
+        g[3][5] = C;
+        g[3][6] = K;
+        g[3][7] = J;
+        g[3][8] = K;
+        g[3][9] = C;
+        g[4][5] = K;
+        g[4][6] = K;
+        g[4][7] = K;
+        g[4][8] = K;
+        g[4][9] = K;
+        g
+    }
+
+    const fn overlay_worker_antennae(mut g: HdGrid) -> HdGrid {
+        g[4][6] = S;
+        g[3][5] = S;
+        g[2][4] = L;
+        g[4][9] = S;
+        g[3][8] = S;
+        g[2][7] = L;
+        g
+    }
+
+    const fn overlay_cloud_wing(mut g: HdGrid, frame1: bool) -> HdGrid {
+        if !frame1 {
+            g[1][11] = W0;
+            g[1][12] = W0;
+            g[1][13] = W1;
+            g[1][14] = W1;
+            g[2][10] = W0;
+            g[2][11] = W0;
+            g[2][12] = W0;
+            g[2][13] = W1;
+            g[2][14] = W1;
+            g[2][15] = W2;
+            g[3][10] = W1;
+            g[3][11] = W0;
+            g[3][12] = W1;
+            g[3][13] = W1;
+            g[3][14] = W2;
+            g[3][15] = W2;
+            g[3][16] = W3;
+            g[4][10] = W2;
+            g[4][11] = W1;
+            g[4][12] = W2;
+            g[4][13] = W2;
+            g[4][14] = W2;
+            g[4][15] = W3;
+            g[4][16] = W3;
+            g[5][11] = W3;
+            g[5][12] = W2;
+            g[5][13] = W3;
+            g[5][14] = W3;
+            g[5][15] = W3;
+        } else {
+            g[2][11] = W0;
+            g[2][12] = W0;
+            g[2][13] = W1;
+            g[2][14] = W1;
+            g[2][15] = W2;
+            g[3][10] = W0;
+            g[3][11] = W0;
+            g[3][12] = W0;
+            g[3][13] = W1;
+            g[3][14] = W1;
+            g[3][15] = W2;
+            g[3][16] = W3;
+            g[4][10] = W1;
+            g[4][11] = W1;
+            g[4][12] = W2;
+            g[4][13] = W2;
+            g[4][14] = W2;
+            g[4][15] = W3;
+            g[4][16] = W3;
+            g[5][11] = W2;
+            g[5][12] = W2;
+            g[5][13] = W3;
+            g[5][14] = W3;
+            g[5][15] = W3;
+            g[5][16] = W3;
+            g[6][12] = W3;
+            g[6][13] = W3;
+            g[6][14] = W3;
+        }
+        g
+    }
+
+    const fn overlay_tucked_wing(mut g: HdGrid) -> HdGrid {
+        g[4][12] = W1;
+        g[4][13] = W1;
+        g[4][14] = W2;
+        g[4][15] = W2;
+        g[5][11] = W2;
+        g[5][12] = W1;
+        g[5][13] = W2;
+        g[5][14] = W2;
+        g[5][15] = W3;
+        g[5][16] = W3;
+        g[6][12] = W3;
+        g[6][13] = W3;
+        g[6][14] = W3;
+        g[6][15] = W3;
+        g
+    }
+
+    const fn overlay_sleeping_face(mut g: HdGrid, with_z: bool) -> HdGrid {
+        // Replace 2x2 open eye with closed `-` horizontal eye (`2x1` dark).
+        g[8][5] = L;
+        g[8][6] = L;
+        g[9][5] = E;
+        g[9][6] = E;
+        if with_z {
+            g[0][0] = Z;
+            g[0][1] = Z;
+            g[0][2] = Z;
+            g[1][2] = Z;
+            g[2][1] = Z;
+            g[3][0] = Z;
+            g[3][1] = Z;
+            g[3][2] = Z;
+        }
+        g
+    }
+
+    pub(super) const HD_QUEEN_WORKING_0: HdGrid =
+        overlay_cloud_wing(overlay_queen_crown(base_bee_grid()), false);
+    pub(super) const HD_QUEEN_WORKING_1: HdGrid =
+        overlay_cloud_wing(overlay_queen_crown(base_bee_grid()), true);
+    pub(super) const HD_QUEEN_WAITING: HdGrid = overlay_sleeping_face(
+        overlay_tucked_wing(overlay_queen_crown(base_bee_grid())),
+        true,
+    );
+    pub(super) const HD_WORKER_WORKING_0: HdGrid =
+        overlay_cloud_wing(overlay_worker_antennae(base_bee_grid()), false);
+    pub(super) const HD_WORKER_WORKING_1: HdGrid =
+        overlay_cloud_wing(overlay_worker_antennae(base_bee_grid()), true);
+    pub(super) const HD_WORKER_WAITING: HdGrid = overlay_sleeping_face(
+        overlay_tucked_wing(overlay_worker_antennae(base_bee_grid())),
+        true,
+    );
+    pub(super) const HD_WORKER_STOPPED: HdGrid = overlay_sleeping_face(
+        overlay_tucked_wing(overlay_worker_antennae(base_bee_grid())),
+        false,
+    );
+
+    pub(super) const HD_MINI_QUEEN: MiniHdGrid = [
+        [O, C, O, C, O, C, O, O],
+        [O, K, K, J, K, K, W1, O],
+        [O, S, L, L, S, B, W2, O],
+        [S, L, G, E, S, B, S, O],
+        [S, B, R, B, S, D, S, S],
+        [O, S, D, D, S, S, O, O],
+        [O, O, S, O, S, O, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_WORKER_WORKING: MiniHdGrid = [
+        [O, L, O, L, O, W0, W1, O],
+        [O, O, S, O, S, W1, W2, O],
+        [O, S, L, L, S, B, S, O],
+        [S, L, G, E, S, B, S, O],
+        [S, B, R, B, S, D, S, S],
+        [O, S, D, D, S, S, O, O],
+        [O, O, S, O, S, O, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_WORKER_WAITING: MiniHdGrid = [
+        [Z, Z, Z, O, O, O, O, O],
+        [O, Z, O, O, L, O, O, O],
+        [Z, Z, Z, O, S, W1, W2, O],
+        [O, S, L, L, S, B, S, O],
+        [S, L, E, E, S, B, S, O],
+        [S, B, R, B, S, D, S, S],
+        [O, S, D, D, S, S, O, O],
+        [O, O, S, O, S, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_WORKER_STOPPED: MiniHdGrid = [
+        [O, O, O, O, O, O, O, O],
+        [O, O, L, O, L, O, O, O],
+        [O, O, O, S, O, W1, W2, O],
+        [O, S, L, L, S, B, S, O],
+        [S, L, E, E, S, B, S, O],
+        [S, B, R, B, S, D, S, S],
+        [O, S, D, D, S, S, O, O],
+        [O, O, S, O, S, O, O, O],
+    ];
+}
+
+fn upscale_nearest<const W: usize, const H: usize>(
+    grid: &[[HdPx; W]; H],
+    palette: BeePalette,
+    muted_wing: bool,
+) -> RasterizedSprite {
+    let scale = HD_SCALE as usize;
+    let out_w = W * scale;
+    let out_h = H * scale;
+    let mut rgba = vec![0u8; out_w * out_h * 4];
+    for (ly, row) in grid.iter().enumerate() {
+        for (lx, &px) in row.iter().enumerate() {
+            let color = resolve_hd_px(px, palette, muted_wing);
+            if color[3] == 0 {
+                continue;
+            }
+            for sy in 0..scale {
+                let py = ly * scale + sy;
+                let row_off = py * out_w * 4;
+                for sx in 0..scale {
+                    let px_idx = row_off + (lx * scale + sx) * 4;
+                    rgba[px_idx..px_idx + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+    RasterizedSprite {
+        width: out_w as u32,
+        height: out_h as u32,
+        rgba,
+    }
+}
+
+/// Lazily rasterizes an HD sprite into `4x` nearest-neighbor RGBA8888 pixels
+/// (`80x64` for full bees, `32x32` for mini-bees).
+///
+/// Called only by `GfxSession` on cache miss (never during `layout()`).
+pub fn rasterize_sprite_rgba(key: SpriteKey) -> RasterizedSprite {
+    let palette = key.palette.resolve();
+    let muted_wing = matches!(
+        key.variant,
+        SpriteVariant::WorkerStopped | SpriteVariant::MiniWorkerStopped
+    );
+    match key.variant {
+        SpriteVariant::QueenWorking0 => {
+            upscale_nearest(&hd_grids::HD_QUEEN_WORKING_0, palette, muted_wing)
+        }
+        SpriteVariant::QueenWorking1 => {
+            upscale_nearest(&hd_grids::HD_QUEEN_WORKING_1, palette, muted_wing)
+        }
+        SpriteVariant::QueenWaiting => {
+            upscale_nearest(&hd_grids::HD_QUEEN_WAITING, palette, muted_wing)
+        }
+        SpriteVariant::WorkerWorking0 => {
+            upscale_nearest(&hd_grids::HD_WORKER_WORKING_0, palette, muted_wing)
+        }
+        SpriteVariant::WorkerWorking1 => {
+            upscale_nearest(&hd_grids::HD_WORKER_WORKING_1, palette, muted_wing)
+        }
+        SpriteVariant::WorkerWaiting => {
+            upscale_nearest(&hd_grids::HD_WORKER_WAITING, palette, muted_wing)
+        }
+        SpriteVariant::WorkerStopped => {
+            upscale_nearest(&hd_grids::HD_WORKER_STOPPED, palette, muted_wing)
+        }
+        SpriteVariant::MiniQueen => upscale_nearest(&hd_grids::HD_MINI_QUEEN, palette, muted_wing),
+        SpriteVariant::MiniWorkerWorking => {
+            upscale_nearest(&hd_grids::HD_MINI_WORKER_WORKING, palette, muted_wing)
+        }
+        SpriteVariant::MiniWorkerWaiting => {
+            upscale_nearest(&hd_grids::HD_MINI_WORKER_WAITING, palette, muted_wing)
+        }
+        SpriteVariant::MiniWorkerStopped => {
+            upscale_nearest(&hd_grids::HD_MINI_WORKER_STOPPED, palette, muted_wing)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +1124,126 @@ mod tests {
                 sum_stop < sum_run,
                 "stopped accent should be dimmer: {sum_stop} < {sum_run}"
             );
+        }
+    }
+
+    fn hd_pixel_at(sprite: &RasterizedSprite, lx: usize, ly: usize) -> [u8; 4] {
+        let px = lx * HD_SCALE as usize;
+        let py = ly * HD_SCALE as usize;
+        let idx = (py * sprite.width as usize + px) * 4;
+        [
+            sprite.rgba[idx],
+            sprite.rgba[idx + 1],
+            sprite.rgba[idx + 2],
+            sprite.rgba[idx + 3],
+        ]
+    }
+
+    #[test]
+    fn hd_full_and_mini_sprites_rasterize_to_expected_dimensions_and_4x_blocks() {
+        let queen = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::QueenWorking0,
+            palette: PaletteKey::Queen,
+        });
+        assert_eq!(queen.width, 80);
+        assert_eq!(queen.height, 64);
+        assert_eq!(queen.rgba.len(), 80 * 64 * 4);
+        // Top-left corner is transparent, and every 4x4 block is uniform (nearest-neighbor).
+        assert_eq!(hd_pixel_at(&queen, 0, 0), [0, 0, 0, 0]);
+        for ly in 0..HD_LOGICAL_HEIGHT {
+            for lx in 0..HD_LOGICAL_WIDTH {
+                let first = hd_pixel_at(&queen, lx, ly);
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        let px = lx * 4 + dx;
+                        let py = ly * 4 + dy;
+                        let idx = (py * 80 + px) * 4;
+                        assert_eq!(&queen.rgba[idx..idx + 4], &first);
+                    }
+                }
+            }
+        }
+
+        let mini = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::MiniQueen,
+            palette: PaletteKey::Queen,
+        });
+        assert_eq!(mini.width, 32);
+        assert_eq!(mini.height, 32);
+        assert_eq!(mini.rgba.len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn hd_queen_working_vs_waiting_and_flutter_frames_match_anatomy() {
+        let q0 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::QueenWorking0,
+            palette: PaletteKey::Queen,
+        });
+        let q1 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::QueenWorking1,
+            palette: PaletteKey::Queen,
+        });
+        let qw = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::QueenWaiting,
+            palette: PaletteKey::Queen,
+        });
+        // Crown ruby accent + bright crown tips present on all Queen variants.
+        assert_eq!(hd_pixel_at(&q0, 7, 3), CROWN_RUBY_RGBA);
+        assert_eq!(hd_pixel_at(&qw, 7, 3), CROWN_RUBY_RGBA);
+        assert_eq!(hd_pixel_at(&qw, 5, 2), color_to_rgba(CROWN_BRIGHT, 0xFF));
+        // Working has 1x1 white glint in 2x2 eye and no `z`; flutter frames differ.
+        assert_eq!(hd_pixel_at(&q0, 5, 8), EYE_GLINT_RGBA);
+        assert_eq!(hd_pixel_at(&q0, 0, 0), [0, 0, 0, 0]);
+        assert_ne!(q0.rgba, q1.rgba);
+        // Waiting Queen has sleeping `z` in top-left and closed horizontal `-` eye.
+        assert_eq!(hd_pixel_at(&qw, 0, 0), color_to_rgba(SLEEP_MUTED, 0xFF));
+        assert_eq!(hd_pixel_at(&qw, 5, 9), color_to_rgba(EYE_DARK, 0xFF));
+        assert_eq!(hd_pixel_at(&qw, 6, 9), color_to_rgba(EYE_DARK, 0xFF));
+        assert_eq!(hd_pixel_at(&qw, 5, 10), BLUSH_RGBA);
+    }
+
+    #[test]
+    fn hd_worker_uses_deterministic_palette_and_unique_slot_ids() {
+        let key_a = PaletteKey::for_worker("swarm-align-dev", AgentState::Running);
+        let key_b = PaletteKey::for_worker("swarm-align-dev", AgentState::Interrupted);
+        assert_eq!(
+            key_a.resolve(),
+            effective_worker_palette("swarm-align-dev", AgentState::Running)
+        );
+        assert_eq!(
+            key_b.resolve(),
+            effective_worker_palette("swarm-align-dev", AgentState::Interrupted)
+        );
+        let mut seen = std::collections::HashSet::new();
+        let variants = [
+            SpriteVariant::QueenWorking0,
+            SpriteVariant::QueenWorking1,
+            SpriteVariant::QueenWaiting,
+            SpriteVariant::WorkerWorking0,
+            SpriteVariant::WorkerWorking1,
+            SpriteVariant::WorkerWaiting,
+            SpriteVariant::WorkerStopped,
+            SpriteVariant::MiniQueen,
+            SpriteVariant::MiniWorkerWorking,
+            SpriteVariant::MiniWorkerWaiting,
+            SpriteVariant::MiniWorkerStopped,
+        ];
+        for idx in 0..WORKER_PALETTES.len() as u8 {
+            for tone in [
+                PaletteTone::Vibrant,
+                PaletteTone::Muted,
+                PaletteTone::Dimmed,
+            ] {
+                let p = PaletteKey::Worker { index: idx, tone };
+                for v in variants {
+                    let id = p.slot_index() * 16 + v.slot_index();
+                    assert!(seen.insert(id), "duplicate slot id {id}");
+                }
+            }
+        }
+        for v in variants {
+            let id = PaletteKey::Queen.slot_index() * 16 + v.slot_index();
+            assert!(seen.insert(id), "duplicate queen slot id {id}");
         }
     }
 }
