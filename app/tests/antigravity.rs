@@ -552,4 +552,37 @@ gemini_flash = "green"
         full_text.contains("high") && full_text.contains("▮▮▮▯▯"),
         "effort extracted from model suffix renders with graphic:\n{full_text}"
     );
+    assert!(
+        full_text.contains("✦ Gemini  session "),
+        "top bar starts with Gemini logo badge:\n{full_text}"
+    );
+
+    // 5. Distinct top bar colors & logos for Claude Code vs Antigravity (default + custom theme)
+    let claude_tmp = TempDir::new();
+    let claude_transcript = copy_session(&claude_tmp, "session_basic");
+    let (_p, claude_obs) = Observer::start(
+        &claude_transcript,
+        Duration::from_millis(50),
+        STALENESS_INTERVAL,
+        DEFAULT_LOG_CAP,
+    )
+    .unwrap();
+    let claude_snap =
+        Snapshot::from_observer(&claude_obs, Theme::default(), View::default(), now(), None);
+    let claude_frame = layout(&claude_snap, 120, 30);
+    assert!(
+        claude_frame.total_text().contains("✻ Claude  session "),
+        "Claude top bar starts with Claude logo badge:\n{}",
+        claude_frame.total_text()
+    );
+    assert_eq!(claude_frame.bands[0].background, Color::Magenta);
+    assert_eq!(claude_frame.bands[0].foreground, Color::White);
+
+    let agy_default_snap =
+        Snapshot::from_observer(&observer, Theme::default(), View::default(), now(), None);
+    let agy_default_frame = layout(&agy_default_snap, 120, 30);
+    assert_eq!(agy_default_frame.bands[0].background, Color::Blue);
+    assert_eq!(agy_default_frame.bands[0].foreground, Color::White);
+    // Bottom status bar keeps the neutral bar_background (Black).
+    assert_eq!(agy_default_frame.bands[1].background, Color::Black);
 }

@@ -333,16 +333,26 @@ fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
     l.up_to_with_segments(cols)
 }
 
-/// Title bar: `session <8 characters>  cwd …  branch …  <platform> [<version>]`
-/// and, at the end, the observer's CPU indicator (10.2). Missing cwd and branch
-/// show up as unknown; for Claude Code a missing version is omitted, while
-/// Antigravity always shows its platform label.
-fn title_line(i: &Snapshot, cols: usize) -> String {
+/// Platform badge shown at the left of the title bar (logo + name), so the
+/// observed platform is recognizable at a glance even without color.
+fn platform_logo(platform: Option<SessionPlatform>) -> Option<&'static str> {
+    match platform {
+        Some(SessionPlatform::ClaudeCode) => Some("✻ Claude"),
+        Some(SessionPlatform::Antigravity) => Some("✦ Gemini"),
+        None => None,
+    }
+}
+
+/// Title bar: `[<logo>  ]session <8 characters>  cwd …  branch …  <platform> [<version>]  cpu …`
+/// Returns the rendered line and the width of the leading logo badge (for bold styling), if shown.
+fn title_line(i: &Snapshot, cols: usize) -> (String, usize) {
     let s = &i.session;
     let short_id: String =
         s.id.as_deref()
             .map(|id| id.chars().take(8).collect())
             .unwrap_or_else(|| "unknown".to_owned());
+    let logo = platform_logo(s.platform);
+    let logo_width = logo.map(fixed_width).unwrap_or(0);
     let cwd = or_unknown(&s.directory);
     let source_badge: Option<String> = match (s.platform, s.version.as_deref()) {
         (Some(SessionPlatform::Antigravity), Some(v)) => Some(format!("Antigravity {v}")),
@@ -354,9 +364,16 @@ fn title_line(i: &Snapshot, cols: usize) -> String {
     let cpu = indicator_text(i.cpu);
     // Text and width together: what is fixed interface text is measured by `fixed_width`
     // and what came from the session, by `width` (ASCII shortcut).
-    let assemble = |with_version: bool, with_branch: bool, with_cwd: &str| {
-        let mut t = format!("session {short_id}  cwd {with_cwd}");
-        let mut l = fixed_width("session   cwd ") + width(&short_id) + width(with_cwd);
+    let assemble = |with_logo: bool, with_version: bool, with_branch: bool, with_cwd: &str| {
+        let mut t = String::new();
+        let mut l = 0usize;
+        if let (true, Some(badge)) = (with_logo, logo) {
+            t.push_str(badge);
+            t.push_str("  ");
+            l += logo_width + 2;
+        }
+        t.push_str(&format!("session {short_id}  cwd {with_cwd}"));
+        l += fixed_width("session   cwd ") + width(&short_id) + width(with_cwd);
         if with_branch {
             t.push_str(&format!("  branch {branch}"));
             l += fixed_width("  branch ") + width(branch);
@@ -370,27 +387,33 @@ fn title_line(i: &Snapshot, cols: usize) -> String {
         (t, l)
     };
     for (v, r) in [(true, true), (false, true), (false, false)] {
-        let (t, l) = assemble(v, r, cwd);
+        let (t, l) = assemble(true, v, r, cwd);
         if l <= cols {
-            return t;
+            return (t, logo_width);
         }
     }
     // The cwd loses its beginning until it fits; if not even a useful stretch of it fits (the
     // ellipsis plus one character), the field drops entirely, label included.
-    let prefix = assemble(false, false, "").1;
+    let prefix = assemble(true, false, false, "").1;
     let spare = cols.saturating_sub(prefix);
     if spare >= 2 {
-        let (t, l) = assemble(false, false, &cut_from_left(cwd, spare));
+        let (t, l) = assemble(true, false, false, &cut_from_left(cwd, spare));
         if l <= cols {
-            return t;
+            return (t, logo_width);
         }
     }
-    // Without cwd: the session and the cpu; then only the cpu, the last to drop.
+    // Try without cwd: logo + session + cpu, then session + cpu, then only cpu.
+    if let Some(badge) = logo {
+        let with_logo = format!("{badge}  session {short_id}  {cpu}");
+        if fixed_width(&with_logo) <= cols {
+            return (with_logo, logo_width);
+        }
+    }
     let with_session = format!("session {short_id}  {cpu}");
     if fixed_width(&with_session) <= cols {
-        return with_session;
+        return (with_session, 0);
     }
-    abbreviate(&cpu, cols)
+    (abbreviate(&cpu, cols), 0)
 }
 
 /// Keeps the end of the text: `…` at the start and the last cells that fit in `max`.
@@ -909,7 +932,8 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
     // The degradation stage comes out of positioning in the space that is left (D6).
     let composition = tree.compose(width, graph_h, graph_screen_y, stage);
 
-    let title = title_line(i, cols);
+    let (title, title_logo_width) = title_line(i, cols);
+    let (title_bg, title_fg) = i.theme.title_bar_colors(i.session.platform);
 
     let legend_y = title_h;
     let graph_y = legend_y + legend_h;
@@ -917,6 +941,16 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
     let footer_y = log_y + log_h;
 
     let mut highlights: Vec<Highlight> = Vec::new();
+    if title_h > 0 && title_logo_width > 0 {
+        highlights.push(Highlight {
+            x: 0,
+            y: 0,
+            width: title_logo_width as u16,
+            role: Role::Session,
+            color: title_fg,
+            bold: true,
+        });
+    }
     let mut paint = |y: u16, segments: &[Segment]| {
         for t in segments {
             highlights.push(Highlight {
@@ -1009,8 +1043,8 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
                 width,
                 height: 1,
             },
-            background: i.theme.bar_background,
-            foreground: i.theme.bar_text,
+            background: title_bg,
+            foreground: title_fg,
         });
     }
     if footer_h > 0 {

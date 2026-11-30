@@ -86,10 +86,11 @@ pub fn help_text() -> String {
          \x20 theme = \"name\"     active theme, defined in [themes.name]\n\
          \x20 [themes.name]      colors: text, background, border, opus, sonnet, haiku, gemini_pro,\n\
          \x20                    gemini_flash, gemini, unknown, running, done, error, arrow, session,\n\
-         \x20                    effort, dim, bar_background, bar_text. Without a theme, the panel\n\
-         \x20                    inherits the terminal's colors (the bars' strip uses the palette's\n\
-         \x20                    black). For an exact shade, declare it: bar_background = \"#232330\"\n\
-         \x20                    (hexadecimal is accepted).\n",
+         \x20                    effort, dim, bar_background, bar_claude, bar_antigravity, bar_text.\n\
+         \x20                    Without a theme, the panel inherits the terminal's colors (the title\n\
+         \x20                    bar uses magenta for Claude and blue for Gemini/Antigravity, and the\n\
+         \x20                    status bar uses black). For an exact shade, declare it:\n\
+         \x20                    bar_background = \"#232330\" (hexadecimal is accepted).\n",
         version = env!("CARGO_PKG_VERSION"),
         min = MIN_FRAME_RATE,
         max = MAX_FRAME_RATE,
