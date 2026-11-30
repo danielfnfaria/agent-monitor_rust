@@ -1,5 +1,6 @@
 //! Observer adapters: everything that touches disk, JSON and Claude Code's internal format.
 
+pub mod auto_discovery;
 pub mod cli;
 pub mod cpu;
 pub mod discovery;

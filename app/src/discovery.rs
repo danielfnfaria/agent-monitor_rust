@@ -113,7 +113,7 @@ impl fmt::Display for DiscoveryError {
 
 impl std::error::Error for DiscoveryError {}
 
-fn io_error(path: &Path, e: std::io::Error) -> DiscoveryError {
+pub(crate) fn io_error(path: &Path, e: std::io::Error) -> DiscoveryError {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
         DiscoveryError::PermissionDenied {
             path: path.to_path_buf(),
@@ -126,7 +126,7 @@ fn io_error(path: &Path, e: std::io::Error) -> DiscoveryError {
     }
 }
 
-fn session_of_file(path: &Path) -> SessionId {
+pub(crate) fn session_of_file(path: &Path) -> SessionId {
     SessionId::new(
         path.file_stem()
             .and_then(|s| s.to_str())
@@ -533,7 +533,7 @@ pub fn antigravity_transcript_path(root: &Path, id: &str) -> PathBuf {
         .join("transcript.jsonl")
 }
 
-fn normalize_workspace(path: &str) -> String {
+pub(crate) fn normalize_workspace(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() && path.starts_with('/') {
         "/".to_owned()
@@ -542,15 +542,15 @@ fn normalize_workspace(path: &str) -> String {
     }
 }
 
-struct HistoryEntry {
-    workspace: String,
-    conversation_id: Option<String>,
-    display: Option<String>,
-    timestamp_ms: Option<i64>,
-    entry_type: Option<String>,
+pub(crate) struct HistoryEntry {
+    pub(crate) workspace: String,
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) display: Option<String>,
+    pub(crate) timestamp_ms: Option<i64>,
+    pub(crate) entry_type: Option<String>,
 }
 
-fn read_antigravity_history(root: &Path) -> Result<Vec<HistoryEntry>, DiscoveryError> {
+pub(crate) fn read_antigravity_history(root: &Path) -> Result<Vec<HistoryEntry>, DiscoveryError> {
     let path = root.join("history.jsonl");
     let file = match File::open(&path) {
         Ok(f) => f,
@@ -607,7 +607,7 @@ fn lookup_workspace_for_session(root: &Path, session_id: &str) -> Option<String>
 
 /// Checks whether line 0 of `transcript` (`step_index: 0`, `USER_INPUT`) matches
 /// any `(timestamp_ms, display)` candidate within ±2 seconds.
-fn matches_first_turn(transcript: &Path, candidates: &[(i64, String)]) -> bool {
+pub(crate) fn matches_first_turn(transcript: &Path, candidates: &[(i64, String)]) -> bool {
     let Ok(file) = File::open(transcript) else {
         return false;
     };
@@ -642,7 +642,7 @@ fn matches_first_turn(transcript: &Path, candidates: &[(i64, String)]) -> bool {
     })
 }
 
-fn list_directories(projects: &Path) -> Result<Vec<PathBuf>, DiscoveryError> {
+pub(crate) fn list_directories(projects: &Path) -> Result<Vec<PathBuf>, DiscoveryError> {
     let entries = match fs::read_dir(projects) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
