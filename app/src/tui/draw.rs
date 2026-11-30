@@ -45,6 +45,18 @@ pub fn draw_into_buffer(buf: &mut Buffer, area: Rect, q: &Frame) {
         }
         buf.set_style(rectangle, style);
     }
+    // Half-block pixel-art cells (Antigravity Swarm bee sprites): explicit fg and optional bg.
+    for p in &q.graph.pixel_cells {
+        let x = area.x.saturating_add(p.x);
+        let y = area.y.saturating_add(p.y);
+        if x < area.right() && y < area.bottom() {
+            let c = &mut buf[(x, y)];
+            c.set_fg(p.fg);
+            if let Some(bg) = p.bg {
+                c.set_bg(bg);
+            }
+        }
+    }
     // Bars: band background and, over it, a light foreground in place of `Reset` (or
     // of a color equal to the background), otherwise the text vanishes on a light theme.
     for f in &q.bands {

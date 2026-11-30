@@ -45,6 +45,8 @@ pub struct Segment {
     pub x: usize,
     pub width: usize,
     pub role: Role,
+    /// Optional explicit color override (used by Swarm mode for per-worker RGB accents).
+    pub color: Option<Color>,
 }
 
 /// The five regions, in the spec's vertical order.
@@ -128,6 +130,10 @@ impl Frame {
         {
             d.x += dx;
             d.y += dy;
+        }
+        for p in &mut self.graph.pixel_cells {
+            p.x += dx;
+            p.y += dy;
         }
     }
 
@@ -268,13 +274,28 @@ fn cut_uncounted(text: &str, max: usize) -> String {
     out
 }
 
+/// Style attached to a piece inside [`LineBuilder`].
+#[derive(Debug, Clone, Copy)]
+struct PiecePaint {
+    role: Role,
+    color: Option<Color>,
+}
+
+#[derive(Debug)]
+struct LinePiece {
+    text: String,
+    width: usize,
+    fixed: bool,
+    paint: Option<PiecePaint>,
+}
+
 /// Builds a line by adding up the width of each piece, separating the interface's
 /// fixed text from session data. A line that fits is never re-measured; one
 /// that does not fit is cut piece by piece, and only non-ASCII data pays the
 /// expensive path (the fixed text, even when non-ASCII, does not count).
 #[derive(Debug, Default)]
 pub struct LineBuilder {
-    pieces: Vec<(String, usize, bool, Option<Role>)>,
+    pieces: Vec<LinePiece>,
     width: usize,
 }
 
@@ -295,7 +316,28 @@ impl LineBuilder {
     pub fn fixed_with(&mut self, text: &str, role: Option<Role>) -> &mut Self {
         let l = fixed_width(text);
         self.width += l;
-        self.pieces.push((text.to_owned(), l, true, role));
+        self.pieces.push(LinePiece {
+            text: text.to_owned(),
+            width: l,
+            fixed: true,
+            paint: role.map(|role| PiecePaint { role, color: None }),
+        });
+        self
+    }
+
+    /// Like [`LineBuilder::fixed_with`], painting the piece with an explicit RGB color.
+    pub fn fixed_colored(&mut self, text: &str, role: Role, color: Color) -> &mut Self {
+        let l = fixed_width(text);
+        self.width += l;
+        self.pieces.push(LinePiece {
+            text: text.to_owned(),
+            width: l,
+            fixed: true,
+            paint: Some(PiecePaint {
+                role,
+                color: Some(color),
+            }),
+        });
         self
     }
 
@@ -303,7 +345,28 @@ impl LineBuilder {
     pub fn data_with(&mut self, text: &str, role: Option<Role>) -> &mut Self {
         let l = width(text);
         self.width += l;
-        self.pieces.push((text.to_owned(), l, false, role));
+        self.pieces.push(LinePiece {
+            text: text.to_owned(),
+            width: l,
+            fixed: false,
+            paint: role.map(|role| PiecePaint { role, color: None }),
+        });
+        self
+    }
+
+    /// Like [`LineBuilder::data_with`], painting the piece with an explicit RGB color.
+    pub fn data_colored(&mut self, text: &str, role: Role, color: Color) -> &mut Self {
+        let l = width(text);
+        self.width += l;
+        self.pieces.push(LinePiece {
+            text: text.to_owned(),
+            width: l,
+            fixed: false,
+            paint: Some(PiecePaint {
+                role,
+                color: Some(color),
+            }),
+        });
         self
     }
 
@@ -320,18 +383,23 @@ impl LineBuilder {
     /// **remain** in the line (a cut piece loses the part that fell outside).
     pub fn up_to_with_segments(self, max: usize) -> (String, Vec<Segment>) {
         let mut segments = Vec::new();
-        let mut record = |x: usize, l: usize, role: Option<Role>| {
-            if let Some(role) = role.filter(|_| l > 0) {
-                segments.push(Segment { x, width: l, role });
+        let mut record = |x: usize, l: usize, paint: Option<PiecePaint>| {
+            if let Some(p) = paint.filter(|_| l > 0) {
+                segments.push(Segment {
+                    x,
+                    width: l,
+                    role: p.role,
+                    color: p.color,
+                });
             }
         };
         if self.width <= max {
             let mut x = 0;
             let mut out = String::new();
-            for (t, l, _, role) in self.pieces {
-                record(x, l, role);
-                x += l;
-                out.push_str(&t);
+            for piece in self.pieces {
+                record(x, piece.width, piece.paint);
+                x += piece.width;
+                out.push_str(&piece.text);
             }
             return (out, segments);
         }
@@ -341,12 +409,12 @@ impl LineBuilder {
         let mut remaining = max - 1;
         let mut x = 0;
         let mut out = String::new();
-        for (text, l, fixed, role) in self.pieces {
-            if l <= remaining {
-                remaining -= l;
-                record(x, l, role);
-                x += l;
-                out.push_str(&text);
+        for piece in self.pieces {
+            if piece.width <= remaining {
+                remaining -= piece.width;
+                record(x, piece.width, piece.paint);
+                x += piece.width;
+                out.push_str(&piece.text);
                 continue;
             }
             // This piece does not fit whole: cut here and stop.
@@ -354,11 +422,11 @@ impl LineBuilder {
             // is made directly down to `remaining` cells: going through `abbreviate(.., remaining + 1)`
             // returned the whole piece when it measured exactly `remaining + 1`, and the
             // line overflowed the border by one cell.
-            if !fixed && !text.is_ascii() {
+            if !piece.fixed && !piece.text.is_ascii() {
                 SLOW_PATH.with(|c| c.set(c.get() + 1));
             }
-            let cut = cut_uncounted(&text, remaining);
-            record(x, fixed_width(&cut), role);
+            let cut = cut_uncounted(&piece.text, remaining);
+            record(x, fixed_width(&cut), piece.paint);
             out.push_str(&cut);
             break;
         }

@@ -13,12 +13,17 @@ use super::frame::{
 };
 use super::graph::{Graph, Stage, sanitize};
 use super::keys::SHORTCUTS;
+use super::swarm_art::{
+    QUEEN_PALETTE, SLEEP_MUTED, STOPPED_COLOR, WORKING_GREEN, is_swarm_session, is_swarm_worker,
+    worker_label, worker_palette,
+};
 use super::theme::{self, Family, Role, Theme};
 use crate::observer::Observer;
 use crate::summary::split_omitted;
 use chrono::{DateTime, Utc};
 use domain::{
-    AgentView, Counts, LogEntry, LogKind, Origin, SessionColor, SessionPlatform, Tokens, Tree,
+    AgentState, AgentView, Counts, LogEntry, LogKind, Origin, SessionColor, SessionPlatform,
+    Tokens, Tree,
 };
 use ratatui::style::Color;
 use std::collections::HashMap;
@@ -294,8 +299,40 @@ fn family_name(f: Family) -> &'static str {
 }
 
 /// One entry per **present** family (agents of the tree and the session's
-/// model), in fixed order.
+/// model), in fixed order. In Antigravity Swarm sessions, shows the swarm
+/// coordinator & worker status legend instead.
 fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
+    if is_swarm_session(i) {
+        let mut working = 0usize;
+        let mut waiting = 0usize;
+        let mut stopped = 0usize;
+        for a in i.tree.agents().filter(|a| is_swarm_worker(a)) {
+            match a.state {
+                AgentState::Running => working += 1,
+                AgentState::Completed => waiting += 1,
+                AgentState::Interrupted => stopped += 1,
+                AgentState::Unknown => {}
+            }
+        }
+        let mut l = LineBuilder::new();
+        l.fixed_colored("♛ coordinator", Role::Session, QUEEN_PALETTE.accent)
+            .fixed("   ")
+            .fixed_colored(
+                &format!("● {working} working"),
+                if working > 0 { Role::Running } else { Role::Dim },
+                if working > 0 { WORKING_GREEN } else { SLEEP_MUTED },
+            )
+            .fixed("   ")
+            .fixed_colored(&format!("○ {waiting} waiting"), Role::Dim, SLEEP_MUTED);
+        if stopped > 0 {
+            l.fixed("   ").fixed_colored(
+                &format!("× {stopped} stopped"),
+                Role::Error,
+                STOPPED_COLOR,
+            );
+        }
+        return l.up_to_with_segments(cols);
+    }
     let mut present: Vec<Family> = i
         .tree
         .agents()
@@ -515,18 +552,36 @@ impl Names {
     }
 }
 
-/// Actor of the entry and the family that gives it color: `session` for the main one
-/// (color of the session's model); for a subagent, the task description (color
-/// of its model). An agent missing from the tree shows up by its short identifier.
-fn actor(i: &Snapshot, names: &Names, origin: &Origin) -> (String, Family) {
+/// Actor of the entry, its model family, and optional Swarm RGB accent color:
+/// `session` (or `coordinator` in Swarm mode) for the main session; for a
+/// subagent, its task description / roster name.
+fn actor(
+    i: &Snapshot,
+    names: &Names,
+    origin: &Origin,
+    swarm: bool,
+) -> (String, Family, Option<Color>) {
     match origin {
-        Origin::Main => (
-            MAIN_ACTOR.to_owned(),
-            Family::from_model(i.session.model.as_deref()),
-        ),
+        Origin::Main => {
+            let label = if swarm { "coordinator" } else { MAIN_ACTOR };
+            let color = swarm.then_some(QUEEN_PALETTE.accent);
+            (
+                label.to_owned(),
+                Family::from_model(i.session.model.as_deref()),
+                color,
+            )
+        }
         Origin::Subagent(id) => match i.tree.agent(id) {
-            Some(a) => (names.of_agent(a), Family::from_model(a.model.as_deref())),
-            None => (short_id(id.as_str()), Family::Unknown),
+            Some(a) => {
+                let color = (swarm && is_swarm_worker(a))
+                    .then(|| worker_palette(&worker_label(a)).accent);
+                (
+                    names.of_agent(a),
+                    Family::from_model(a.model.as_deref()),
+                    color,
+                )
+            }
+            None => (short_id(id.as_str()), Family::Unknown, None),
         },
     }
 }
@@ -579,15 +634,19 @@ fn log_line(
     columns: Columns,
     e: &LogEntry,
     cols: usize,
+    swarm: bool,
 ) -> (String, Vec<Segment>) {
-    let (name, family) = actor(i, names, &e.origin);
+    let (name, family, color_override) = actor(i, names, &e.origin, swarm);
     let (body, omitted) = split_omitted(&e.text);
     let (tool, rest) = tool_and_rest(e, body);
     let mut l = LineBuilder::new();
     // Every entry shows time and actor, even repeated: one line per entry.
     l.fixed_with(&e.timestamp.format("%H:%M:%S").to_string(), Some(Role::Dim))
-        .fixed("  ")
-        .data_with(&name, Some(Role::Family(family)));
+        .fixed("  ");
+    match color_override {
+        Some(rgb) => l.data_colored(&name, Role::Family(family), rgb),
+        None => l.data_with(&name, Some(Role::Family(family))),
+    };
     l.fixed(&" ".repeat(columns.actor.saturating_sub(width(&name)) + 2));
     if let Some(f) = &tool {
         l.data_with(f, Some(Role::Arrow));
@@ -606,11 +665,12 @@ fn log_lines(i: &Snapshot, cols: usize, height: usize) -> Vec<(String, Vec<Segme
     if i.view.help {
         return help_lines(cols, height);
     }
+    let swarm = is_swarm_session(i);
     let names = Names::da(&i.tree);
     let window = log_window(i, height).0;
     let mut columns = Columns::default();
     for e in window {
-        columns.actor = columns.actor.max(width(&actor(i, &names, &e.origin).0));
+        columns.actor = columns.actor.max(width(&actor(i, &names, &e.origin, swarm).0));
         let (body, _) = split_omitted(&e.text);
         if let (Some(f), _) = tool_and_rest(e, body) {
             columns.tool = columns.tool.max(width(&f));
@@ -618,7 +678,7 @@ fn log_lines(i: &Snapshot, cols: usize, height: usize) -> Vec<(String, Vec<Segme
     }
     window
         .iter()
-        .map(|e| log_line(i, &names, columns, e, cols))
+        .map(|e| log_line(i, &names, columns, e, cols, swarm))
         .collect()
 }
 
@@ -958,7 +1018,7 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
                 y,
                 width: t.width as u16,
                 role: t.role,
-                color: i.color(t.role),
+                color: t.color.unwrap_or_else(|| i.color(t.role)),
                 bold: false,
             });
         }
@@ -977,6 +1037,7 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
         x,
         width,
         role: Role::Border,
+        color: None,
     };
     let mut current_y = log_y;
     if log_ruler {

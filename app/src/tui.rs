@@ -12,5 +12,6 @@ pub mod frame;
 pub mod graph;
 pub mod keys;
 pub mod layout;
+pub mod swarm_art;
 pub mod terminal;
 pub mod theme;

@@ -13,8 +13,14 @@ use super::frame::{
     Highlight, LineBuilder, Rectangle, abbreviate, fixed_width, graphemes_with_width,
 };
 use super::layout::{Snapshot, abbreviate_model, indicator};
+use super::swarm_art::{
+    BeeKind, CROWN_BRIGHT, MINI_BEE_WIDTH, PixelCell, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT,
+    SPRITE_WIDTH, SpriteGlyph, WORKING_GREEN, effective_worker_palette, is_swarm_session,
+    is_swarm_worker, render_bee, render_mini_bee, worker_label, worker_status_badge,
+};
 use super::theme::{Family, Role};
 use domain::{AgentId, AgentState, AgentView, Parent, Tree};
+use ratatui::style::Color;
 use std::collections::BTreeSet;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -35,7 +41,9 @@ type Mark = (usize, usize, usize, Role);
 /// Gap between columns: trunks, dash and arrow.
 pub const GAP: usize = 4;
 const MAX_NODE_WIDTH: usize = 34;
+const MAX_SWARM_NODE_WIDTH: usize = 36;
 const MAX_ROOT_WIDTH: usize = 30;
+const MAX_SWARM_ROOT_WIDTH: usize = 34;
 const MIN_ROOT_WIDTH: usize = 12;
 const ARROW: &str = "▶";
 /// Dotted dash of the connector, between the trunk and the arrow (18.6).
@@ -149,6 +157,9 @@ pub struct GraphInfo {
     pub root: Option<Rectangle>,
     pub nodes: Vec<FrameNode>,
     pub highlights: Vec<Highlight>,
+    /// Per-cell RGB foreground/background pairs for half-block pixel-art sprites
+    /// (populated only in Antigravity Swarm sessions).
+    pub pixel_cells: Vec<PixelCell>,
     /// `(stage, hidden)` of each positioned stage: the chosen one is the one with the fewest
     /// hidden and, on a tie, the least degraded.
     pub candidates: Vec<(Stage, usize)>,
@@ -169,6 +180,9 @@ struct Node<'a> {
     /// 1 = child of the main session.
     column: usize,
     live: bool,
+    /// Whether this node is a display target (running agents; in Swarm mode,
+    /// also non-running swarm workers so waiting/stopped bees stay visible).
+    target: bool,
 }
 
 /// The tree to draw: running agents plus the passthrough nodes, in pre-order.
@@ -178,6 +192,7 @@ pub struct Graph<'a> {
     max_column: usize,
     live_count: usize,
     has_passthrough: bool,
+    swarm: bool,
 }
 
 /// Result of positioning one stage.
@@ -197,9 +212,14 @@ struct Plan {
 
 impl<'a> Graph<'a> {
     pub fn new(i: &'a Snapshot) -> Self {
-        let passthrough = i.tree.closed_ancestors_on_path();
+        let swarm = is_swarm_session(i);
+        let keep = if swarm {
+            swarm_keep_set(&i.tree)
+        } else {
+            i.tree.closed_ancestors_on_path()
+        };
         let mut nodes = Vec::new();
-        descend(&i.tree, &Parent::Session, None, 1, &passthrough, &mut nodes);
+        descend(&i.tree, &Parent::Session, None, 1, &keep, swarm, &mut nodes);
         let max_column = nodes.iter().map(|n| n.column).max().unwrap_or(0);
         let live_count = nodes.iter().filter(|n| n.live).count();
         let has_passthrough = nodes.iter().any(|n| !n.live);
@@ -209,6 +229,55 @@ impl<'a> Graph<'a> {
             max_column,
             live_count,
             has_passthrough,
+            swarm,
+        }
+    }
+
+    fn effective_root_width(&self, cols: usize) -> usize {
+        if !self.swarm {
+            return root_width(cols);
+        }
+        if cols < 8 {
+            return cols;
+        }
+        MAX_SWARM_ROOT_WIDTH
+            .min((cols / 3).max(MIN_ROOT_WIDTH))
+            .min(cols - 4)
+    }
+
+    fn stage_node_height(&self, stage: Stage) -> u16 {
+        if !self.swarm {
+            return stage.node_height();
+        }
+        match stage {
+            Stage::Full => SPRITE_HEIGHT as u16 + BORDER_LINES,
+            Stage::NoName | Stage::DescriptionOnly => 1 + BORDER_LINES,
+            Stage::Mark => 1,
+        }
+    }
+
+    fn stage_min_width(&self, stage: Stage) -> usize {
+        if !self.swarm {
+            return stage.min_width()
+                + if self.has_passthrough {
+                    stage.passthrough_extra()
+                } else {
+                    0
+                };
+        }
+        match stage {
+            Stage::Full => 22,
+            Stage::NoName => 16,
+            Stage::DescriptionOnly => 10,
+            Stage::Mark => 1,
+        }
+    }
+
+    fn max_node_width(&self, stage: Stage) -> usize {
+        if self.swarm && stage == Stage::Full {
+            MAX_SWARM_NODE_WIDTH
+        } else {
+            MAX_NODE_WIDTH
         }
     }
 
@@ -293,7 +362,26 @@ impl<'a> Graph<'a> {
 
     /// Lines of the root: content plus the two border lines (if there is a box).
     fn root_height(&self, root_w: usize) -> usize {
-        self.root_lines(root_w).0.len()
+        if self.swarm {
+            self.swarm_root_height(root_w)
+        } else {
+            self.root_lines(root_w).0.len()
+        }
+    }
+
+    /// Coordinator (Queen Bee) root card height in Swarm mode.
+    fn swarm_root_height(&self, width: usize) -> usize {
+        let s = &self.i.session;
+        let has_advisor = s.advisor.is_some();
+        if width < MIN_ROOT_BOX_WIDTH {
+            2 + usize::from(has_advisor) + 1
+        } else if width >= 20 {
+            // Top border + 3 sprite rows (or 4 with advisor) + bottom border.
+            SPRITE_HEIGHT + usize::from(has_advisor) + BORDER_LINES as usize
+        } else {
+            // Compact framed coordinator card: 2 content rows (+ advisor) + 2 borders.
+            2 + usize::from(has_advisor) + BORDER_LINES as usize
+        }
     }
 
     // ------------------------------------------------------------ planning
@@ -304,12 +392,15 @@ impl<'a> Graph<'a> {
     /// columns, what fits plus the indicator line.
     pub fn requested_height(&self, width: u16) -> u16 {
         let cols = width as usize;
-        let root_w = root_width(cols);
+        let root_w = self.effective_root_width(cols);
         let mut requested = self.root_height(root_w);
         for stage in Stage::ALL {
             let plan = self.plan(stage, root_w, cols, usize::MAX / 4);
-            let children =
-                children_height(&self.nodes, &plan.admitted, stage.node_height() as usize);
+            let children = children_height(
+                &self.nodes,
+                &plan.admitted,
+                self.stage_node_height(stage) as usize,
+            );
             if plan.hidden_by_width == 0 || stage == Stage::Mark {
                 requested = requested.max(children + usize::from(plan.hidden > 0));
                 break;
@@ -321,13 +412,8 @@ impl<'a> Graph<'a> {
     /// Positions the stage for real: how many columns fit, which nodes fit and
     /// how many running agents are left out.
     fn plan(&self, stage: Stage, root_w: usize, width: usize, height: usize) -> Plan {
-        let node_h = stage.node_height() as usize;
-        let min_width = stage.min_width()
-            + if self.has_passthrough {
-                stage.passthrough_extra()
-            } else {
-                0
-            };
+        let node_h = self.stage_node_height(stage) as usize;
+        let min_width = self.stage_min_width(stage);
         let available = width.saturating_sub(root_w);
         let fit = available / (GAP + min_width);
         let columns = fit.min(self.max_column);
@@ -337,11 +423,11 @@ impl<'a> Graph<'a> {
             min_width
         } else {
             ((available - columns * GAP) / columns)
-                .min(MAX_NODE_WIDTH)
+                .min(self.max_node_width(stage))
                 .max(min_width)
         };
 
-        let mut admitted = admit(&self.nodes, columns, node_h, height);
+        let mut admitted = admit(&self.nodes, columns, node_h, height, self.swarm);
         let mut hidden = self.hidden_of(&admitted);
         let mut tree_lines = height;
         let mut indicator = false;
@@ -351,7 +437,7 @@ impl<'a> Graph<'a> {
             // agent without warning. With no width for even `+N`, the line is left to
             // the tree (explicit case: nothing reasonable fits).
             let least = height.saturating_sub(1);
-            let admitted2 = admit(&self.nodes, columns, node_h, least);
+            let admitted2 = admit(&self.nodes, columns, node_h, least, self.swarm);
             let hidden2 = self.hidden_of(&admitted2);
             if indicator_fits(width, root_w, hidden2) {
                 tree_lines = least;
@@ -363,7 +449,7 @@ impl<'a> Graph<'a> {
         let hidden_by_width = self
             .nodes
             .iter()
-            .filter(|n| n.live && n.column > columns)
+            .filter(|n| n.target && n.column > columns)
             .count();
         Plan {
             stage,
@@ -382,7 +468,7 @@ impl<'a> Graph<'a> {
         self.nodes
             .iter()
             .zip(admitted)
-            .filter(|(n, a)| n.live && !**a)
+            .filter(|(n, a)| n.target && !**a)
             .count()
     }
 
@@ -399,7 +485,7 @@ impl<'a> Graph<'a> {
     ) -> Composition {
         let cols = width as usize;
         let rows = height as usize;
-        let root_w = root_width(cols);
+        let root_w = self.effective_root_width(cols);
         let plans: Vec<Plan> = Stage::ALL
             .iter()
             .map(|&e| self.plan(e, root_w, cols, rows))
@@ -423,11 +509,23 @@ impl<'a> Graph<'a> {
         screen_y: u16,
     ) -> Composition {
         let stage = plan.stage;
-        let node_h = stage.node_height() as usize;
+        let node_h = self.stage_node_height(stage) as usize;
         let w = plan.node_width;
-        let (mut root_lines, root_glyph, root_marks) = self.root_lines(root_w);
-        root_lines.truncate(rows);
-        let rh = root_lines.len();
+        let theme = &self.i.theme;
+
+        let mut grid = Grid::new(cols, rows);
+        let mut highlights: Vec<Highlight> = Vec::new();
+        let mut pixel_cells: Vec<PixelCell> = Vec::new();
+
+        // Compute root height up front so `positions` places children relative to it.
+        let (standard_root, rh) = if self.swarm {
+            (None, self.swarm_root_height(root_w).min(rows))
+        } else {
+            let (mut lines, glyph, marks) = self.root_lines(root_w);
+            lines.truncate(rows);
+            let h = lines.len();
+            (Some((lines, glyph, marks)), h)
+        };
         let pos = positions(
             &self.nodes,
             &plan.admitted,
@@ -436,43 +534,77 @@ impl<'a> Graph<'a> {
             plan.tree_lines,
             rows,
         );
-        let theme = &self.i.theme;
-
-        let mut grid = Grid::new(cols, rows);
-        let mut highlights: Vec<Highlight> = Vec::new();
-        let mut highlight = |x: usize, y: usize, width: usize, role: Role, bold: bool| {
-            highlights.push(Highlight {
-                x: x as u16,
-                y: screen_y + y as u16,
-                width: width as u16,
-                role,
-                color: theme.color(role),
-                bold,
-            });
-        };
 
         // Root.
-        for (k, l) in root_lines.iter().enumerate() {
-            grid.write(0, pos.root_y + k, l);
-        }
-        // The whole session box in magenta; on top of it, whatever has a role of its own.
-        // Only the structure: the title on the top border and the box strokes; the
-        // labels and values inside stay in the terminal default.
-        for (k, l) in root_lines.iter().enumerate() {
-            if k == 0 {
-                highlight(0, pos.root_y, root_w, Role::Session, false);
-                continue;
+        if self.swarm {
+            self.draw_swarm_root(
+                &mut grid,
+                &mut highlights,
+                &mut pixel_cells,
+                root_w,
+                pos.root_y,
+                rh,
+                screen_y,
+            );
+        } else if let Some((root_lines, root_glyph, root_marks)) = standard_root {
+            for (k, l) in root_lines.iter().enumerate() {
+                grid.write(0, pos.root_y + k, l);
             }
-            for (c, lw) in stroke_runs(l) {
-                highlight(c, pos.root_y + k, lw, Role::Session, false);
+            // The whole session box in magenta; on top of it, whatever has a role of its own.
+            // Only the structure: the title on the top border and the box strokes; the
+            // labels and values inside stay in the terminal default.
+            for (k, l) in root_lines.iter().enumerate() {
+                if k == 0 {
+                    push_highlight(
+                        &mut highlights,
+                        screen_y,
+                        0,
+                        pos.root_y,
+                        root_w,
+                        Role::Session,
+                        theme.color(Role::Session),
+                        false,
+                    );
+                    continue;
+                }
+                for (c, lw) in stroke_runs(l) {
+                    push_highlight(
+                        &mut highlights,
+                        screen_y,
+                        c,
+                        pos.root_y + k,
+                        lw,
+                        Role::Session,
+                        theme.color(Role::Session),
+                        false,
+                    );
+                }
             }
-        }
-        for (l, c, lw, role) in root_marks.into_iter().filter(|m| m.0 < rh) {
-            highlight(c, pos.root_y + l, lw, role, false);
-        }
-        if let Some((l, c)) = root_glyph.filter(|&(l, _)| l < rh) {
-            if self.i.session.busy {
-                highlight(c, pos.root_y + l, 1, Role::Running, false);
+            for (l, c, lw, role) in root_marks.into_iter().filter(|m| m.0 < rh) {
+                push_highlight(
+                    &mut highlights,
+                    screen_y,
+                    c,
+                    pos.root_y + l,
+                    lw,
+                    role,
+                    theme.color(role),
+                    false,
+                );
+            }
+            if let Some((l, c)) = root_glyph.filter(|&(l, _)| l < rh) {
+                if self.i.session.busy {
+                    push_highlight(
+                        &mut highlights,
+                        screen_y,
+                        c,
+                        pos.root_y + l,
+                        1,
+                        Role::Running,
+                        theme.color(Role::Running),
+                        false,
+                    );
+                }
             }
         }
         let root_area = (rh > 0).then(|| Rectangle {
@@ -497,29 +629,80 @@ impl<'a> Graph<'a> {
             }
             let x = column_x(n.column);
             let y = pos.y[u];
-            let family = Role::Family(Family::from_model(n.v.model.as_deref()));
-            let (lines, marks) = self.node_lines(n, stage, w);
-            for (k, l) in lines.iter().enumerate() {
-                grid.write(x, y + k, l);
-            }
-            // Active node: only the border in the family color; title and description stay
-            // in the terminal default (color marks structure, not content). Passthrough
-            // node: dimmed as a whole (the state comes as text). The model
-            // remains written in the title, so the color is never the only carrier.
-            if n.live {
+            if self.swarm && is_swarm_worker(n.v) {
+                self.draw_swarm_worker_node(
+                    n,
+                    stage,
+                    x,
+                    y,
+                    w,
+                    screen_y,
+                    &mut grid,
+                    &mut highlights,
+                    &mut pixel_cells,
+                );
+            } else if self.swarm && stage == Stage::Full {
+                self.draw_swarm_helper_full_node(
+                    n,
+                    x,
+                    y,
+                    w,
+                    screen_y,
+                    &mut grid,
+                    &mut highlights,
+                );
+            } else {
+                let family = Role::Family(Family::from_model(n.v.model.as_deref()));
+                let (lines, marks) = self.node_lines(n, stage, w);
                 for (k, l) in lines.iter().enumerate() {
-                    for (c, lw) in stroke_runs(l) {
-                        highlight(x + c, y + k, lw, family, false);
+                    grid.write(x, y + k, l);
+                }
+                // Active node: only the border in the family color; title and description stay
+                // in the terminal default (color marks structure, not content). Passthrough
+                // node: dimmed as a whole (the state comes as text). The model
+                // remains written in the title, so the color is never the only carrier.
+                if n.live {
+                    for (k, l) in lines.iter().enumerate() {
+                        for (c, lw) in stroke_runs(l) {
+                            push_highlight(
+                                &mut highlights,
+                                screen_y,
+                                x + c,
+                                y + k,
+                                lw,
+                                family,
+                                theme.color(family),
+                                false,
+                            );
+                        }
+                    }
+                } else {
+                    for k in 0..lines.len() {
+                        push_highlight(
+                            &mut highlights,
+                            screen_y,
+                            x,
+                            y + k,
+                            w,
+                            Role::Dim,
+                            theme.color(Role::Dim),
+                            false,
+                        );
                     }
                 }
-            } else {
-                for k in 0..lines.len() {
-                    highlight(x, y + k, w, Role::Dim, false);
+                for (k, c, lw, role) in marks {
+                    let p = role.unwrap_or(family);
+                    push_highlight(
+                        &mut highlights,
+                        screen_y,
+                        x + c,
+                        y + k,
+                        lw,
+                        p,
+                        theme.color(p),
+                        false,
+                    );
                 }
-            }
-            for (k, c, lw, role) in marks {
-                let p = role.unwrap_or(family);
-                highlight(x + c, y + k, lw, p, false);
             }
             let area = Rectangle {
                 x: x as u16,
@@ -588,7 +771,25 @@ impl<'a> Graph<'a> {
                 if child {
                     grid.write(gap_x + 2, line, DOTTED_DASH);
                     grid.write(gap_x + 3, line, ARROW);
-                    highlight(gap_x + 3, line, 1, Role::Arrow, true);
+                    let destination = centers.iter().position(|&c| c == line).map(|k| children[k]);
+                    let (arrow_color, arrow_bold, pulse_color) = match destination {
+                        Some(d) if self.swarm && is_swarm_worker(self.nodes[d].v) => {
+                            let label = worker_label(self.nodes[d].v);
+                            let p = effective_worker_palette(&label, self.nodes[d].v.state);
+                            (p.accent, self.nodes[d].live, WORKING_GREEN)
+                        }
+                        _ => (theme.color(Role::Arrow), true, theme.color(Role::Running)),
+                    };
+                    push_highlight(
+                        &mut highlights,
+                        screen_y,
+                        gap_x + 3,
+                        line,
+                        1,
+                        Role::Arrow,
+                        arrow_color,
+                        arrow_bold,
+                    );
                     // Pulse: color only, on the two movable cells of the gap — the trunk
                     // of this line and the `┈` dash. The exit dot `•` and the tip
                     // `▶` stay still, so the arrow does not change color. Painting
@@ -599,18 +800,26 @@ impl<'a> Graph<'a> {
                     // or rate of its own), only for a running agent: the session
                     // state does not enter, whoever works is the destination. The destination
                     // already has a glyph and state as text.
-                    let destination = centers.iter().position(|&c| c == line).map(|k| children[k]);
                     let pulse_x = gap_x + 1 + pulse_position(self.i.tick);
                     let movable = pulse_x < gap_x + 3;
                     if destination.is_some_and(|d| self.nodes[d].live) && movable {
-                        highlight(pulse_x, line, 1, Role::Running, true);
+                        push_highlight(
+                            &mut highlights,
+                            screen_y,
+                            pulse_x,
+                            line,
+                            1,
+                            Role::Running,
+                            pulse_color,
+                            true,
+                        );
                     }
                 }
             }
         }
 
         // Empty state and indicator of hidden ones.
-        if self.live_count == 0 {
+        if self.nodes.is_empty() {
             let mut m = LineBuilder::new();
             m.fixed("(no agents running)");
             let x = root_w + GAP;
@@ -652,12 +861,663 @@ impl<'a> Graph<'a> {
             root: root_area,
             nodes: nodes_info,
             highlights,
+            pixel_cells,
             candidates,
             indicator: drew_indicator,
         };
         Composition {
             lines: grid.lines(),
             info,
+        }
+    }
+
+    /// Coordinator (Queen Bee) card in Swarm mode: golden striped pixel-art bee
+    /// with tiny gold crown, warm gold coordinator border & crown badge (`♛`),
+    /// preserving session model, effort, advisor, and working/waiting status.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_swarm_root(
+        &self,
+        grid: &mut Grid,
+        highlights: &mut Vec<Highlight>,
+        pixel_cells: &mut Vec<PixelCell>,
+        width: usize,
+        root_y: usize,
+        rh: usize,
+        screen_y: u16,
+    ) {
+        if rh == 0 || width == 0 {
+            return;
+        }
+        let s = &self.i.session;
+        let theme = &self.i.theme;
+        let gold = QUEEN_PALETTE.accent;
+        let status_color = if s.busy { WORKING_GREEN } else { SLEEP_MUTED };
+        let (status_glyph, status_word) = if s.busy {
+            ("●", "working")
+        } else {
+            ("○", "waiting")
+        };
+        let glyph = indicator(self.i.tick, s.busy).to_string();
+
+        // Unframed plain-text fallback on ultra-narrow terminals.
+        if width < MIN_ROOT_BOX_WIDTH {
+            let mut plain: Vec<(String, bool)> = Vec::new();
+            let mut m = LineBuilder::new();
+            m.fixed("♛ ").fixed(status_glyph);
+            plain.push((m.up_to(width), true));
+            let mut m = LineBuilder::new();
+            root_value(&mut m, s.model.as_deref());
+            plain.push((m.up_to(width), false));
+            if let Some(a) = s.advisor.as_deref() {
+                let mut m = LineBuilder::new();
+                root_value(&mut m, Some(a));
+                plain.push((m.up_to(width), false));
+            }
+            let mut m = LineBuilder::new();
+            match &s.effort {
+                Some(e) => m.data(e),
+                None => m.data_with("unknown", Some(Role::Dim)),
+            };
+            plain.push((m.up_to(width), false));
+            for (k, (line, accent_gold)) in plain.into_iter().take(rh).enumerate() {
+                grid.write(0, root_y + k, &line);
+                if accent_gold {
+                    push_highlight(
+                        highlights,
+                        screen_y,
+                        0,
+                        root_y + k,
+                        width,
+                        Role::Session,
+                        gold,
+                        true,
+                    );
+                }
+            }
+            return;
+        }
+
+        let interior = width - 2;
+        let (top, glyph_col) = top_border(
+            width,
+            &["coordinator ♛", "coord ♛", "♛"],
+            Some(&glyph),
+            false,
+        );
+        let mut lines: Vec<String> = Vec::with_capacity(rh);
+        let mut extra_hl: Vec<(usize, usize, usize, Role, Color, bool)> = Vec::new();
+        lines.push(top.clone());
+
+        let with_full_sprite = width >= 20;
+        let mut sprite_start_col: Option<usize> = None;
+
+        if with_full_sprite {
+            // Layout inside box: `│ [7-col queen bee] [gap] [info text...] │`
+            let gap = if interior >= SPRITE_WIDTH + 16 { 2 } else { 1 };
+            let prefix_len = 1 + SPRITE_WIDTH + gap;
+            let text_w = interior.saturating_sub(prefix_len);
+            let show_labels = text_w >= 17;
+            sprite_start_col = Some(2);
+
+            // Row 0: model
+            let mut r0 = LineBuilder::new();
+            if show_labels {
+                r0.fixed("model:  ");
+            }
+            root_value(&mut r0, s.model.as_deref());
+
+            // Row 1: effort (with bar when space allows)
+            let mut r1 = LineBuilder::new();
+            if show_labels {
+                r1.fixed("effort: ");
+            }
+            let effort_room = if show_labels {
+                text_w.saturating_sub(8)
+            } else {
+                text_w
+            };
+            if effort_room >= 8 {
+                if let Some((filled, empty)) = s.effort.as_deref().and_then(effort_graphic) {
+                    r1.fixed_with(&"▮".repeat(filled), Some(Role::Effort))
+                        .fixed_with(&"▯".repeat(empty), Some(Role::Dim))
+                        .fixed(" ");
+                }
+            }
+            match &s.effort {
+                Some(e) => r1.data(e),
+                None => r1.data_with("unknown", Some(Role::Dim)),
+            };
+
+            // Optional advisor row
+            let advisor_row = s.advisor.as_deref().map(|a| {
+                let mut ra = LineBuilder::new();
+                if show_labels {
+                    ra.fixed("advisor:");
+                    ra.fixed(" ");
+                }
+                root_value(&mut ra, Some(a));
+                ra
+            });
+
+            // Status row: `● working` / `○ waiting`
+            let mut r_status = LineBuilder::new();
+            r_status.fixed_colored(
+                &format!("{status_glyph} {status_word}"),
+                if s.busy { Role::Running } else { Role::Dim },
+                status_color,
+            );
+
+            let mut rows_builders = vec![r0, r1];
+            if let Some(ra) = advisor_row {
+                rows_builders.push(ra);
+            }
+            rows_builders.push(r_status);
+
+            let pad = " ".repeat(prefix_len);
+            for (k, builder) in rows_builders.into_iter().enumerate() {
+                let (text, segments) = builder.up_to_with_segments(text_w);
+                let row_idx = k + 1;
+                for seg in segments {
+                    let c = seg.color.unwrap_or_else(|| theme.color(seg.role));
+                    extra_hl.push((row_idx, 1 + prefix_len + seg.x, seg.width, seg.role, c, false));
+                }
+                lines.push(finished_box_line(format!("{pad}{text}"), interior, "│"));
+            }
+        } else {
+            // Compact framed coordinator card (12 <= width < 20): 2-cell mini-queen + text.
+            let prefix_len = 1 + MINI_BEE_WIDTH + 1;
+            let text_w = interior.saturating_sub(prefix_len);
+            let pad = " ".repeat(prefix_len);
+
+            let mut r0 = LineBuilder::new();
+            root_value(&mut r0, s.model.as_deref());
+            let (t0, s0) = r0.up_to_with_segments(text_w);
+            for seg in s0 {
+                let c = seg.color.unwrap_or_else(|| theme.color(seg.role));
+                extra_hl.push((1, 1 + prefix_len + seg.x, seg.width, seg.role, c, false));
+            }
+            lines.push(finished_box_line(format!("{pad}{t0}"), interior, "│"));
+
+            if let Some(a) = s.advisor.as_deref() {
+                let mut ra = LineBuilder::new();
+                root_value(&mut ra, Some(a));
+                let (ta, sa) = ra.up_to_with_segments(interior.saturating_sub(1));
+                let row_idx = lines.len();
+                for seg in sa {
+                    let c = seg.color.unwrap_or_else(|| theme.color(seg.role));
+                    extra_hl.push((row_idx, 2 + seg.x, seg.width, seg.role, c, false));
+                }
+                lines.push(finished_box_line(format!(" {ta}"), interior, "│"));
+            }
+
+            let mut r_status = LineBuilder::new();
+            r_status.fixed_colored(
+                &format!("{status_glyph} {status_word}"),
+                if s.busy { Role::Running } else { Role::Dim },
+                status_color,
+            );
+            let (ts, ss) = r_status.up_to_with_segments(interior.saturating_sub(1));
+            let row_idx = lines.len();
+            for seg in ss {
+                let c = seg.color.unwrap_or_else(|| theme.color(seg.role));
+                extra_hl.push((row_idx, 2 + seg.x, seg.width, seg.role, c, false));
+            }
+            lines.push(finished_box_line(format!(" {ts}"), interior, "│"));
+        }
+
+        lines.push(bottom_border(width, false));
+        lines.truncate(rh);
+
+        // Write box lines and warm gold coordinator highlights.
+        for (k, l) in lines.iter().enumerate() {
+            grid.write(0, root_y + k, l);
+            if k == 0 {
+                push_highlight(highlights, screen_y, 0, root_y, width, Role::Session, gold, false);
+                // Bold coordinator title & gleaming crown badge `♛`.
+                if let Some(crown_col) = cell_of_char(l, '♛') {
+                    if crown_col > 2 {
+                        push_highlight(
+                            highlights,
+                            screen_y,
+                            2,
+                            root_y,
+                            crown_col - 2,
+                            Role::Session,
+                            gold,
+                            true,
+                        );
+                    }
+                    push_highlight(
+                        highlights,
+                        screen_y,
+                        crown_col,
+                        root_y,
+                        1,
+                        Role::Session,
+                        CROWN_BRIGHT,
+                        true,
+                    );
+                }
+                if let Some(c) = glyph_col {
+                    push_highlight(
+                        highlights,
+                        screen_y,
+                        c,
+                        root_y,
+                        1,
+                        if s.busy { Role::Running } else { Role::Dim },
+                        status_color,
+                        s.busy,
+                    );
+                }
+            } else {
+                for (c, lw) in stroke_runs(l) {
+                    push_highlight(
+                        highlights,
+                        screen_y,
+                        c,
+                        root_y + k,
+                        lw,
+                        Role::Session,
+                        gold,
+                        false,
+                    );
+                }
+            }
+        }
+        for (row_idx, col, lw, role, color, bold) in extra_hl {
+            if row_idx < rh {
+                push_highlight(highlights, screen_y, col, root_y + row_idx, lw, role, color, bold);
+            }
+        }
+
+        // Overlay pixel-art Queen Bee sprite (full 7x3 or compact 2-cell mini-queen).
+        if let Some(col0) = sprite_start_col {
+            let sprite = render_bee(
+                BeeKind::Queen {
+                    busy: s.busy,
+                    tick: self.i.tick,
+                },
+                QUEEN_PALETTE,
+            );
+            for (r, row_glyphs) in sprite.iter().enumerate() {
+                if 1 + r < rh {
+                    write_sprite_row(
+                        grid,
+                        pixel_cells,
+                        screen_y,
+                        col0,
+                        root_y + 1 + r,
+                        row_glyphs,
+                    );
+                }
+            }
+        } else if rh > 1 {
+            let mini = render_mini_bee(
+                BeeKind::Queen {
+                    busy: s.busy,
+                    tick: self.i.tick,
+                },
+                QUEEN_PALETTE,
+            );
+            write_sprite_row(grid, pixel_cells, screen_y, 2, root_y + 1, &mini);
+        }
+    }
+
+    /// Renders a single Swarm worker node card (or degraded compact/mark form)
+    /// with its deterministic per-worker palette, pixel-art bee sprite, and
+    /// lifecycle state indicators.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_swarm_worker_node(
+        &self,
+        n: &Node<'_>,
+        stage: Stage,
+        x: usize,
+        y: usize,
+        w: usize,
+        screen_y: u16,
+        grid: &mut Grid,
+        highlights: &mut Vec<Highlight>,
+        pixel_cells: &mut Vec<PixelCell>,
+    ) {
+        let v = n.v;
+        let label = worker_label(v);
+        let palette = effective_worker_palette(&label, v.state);
+        let accent = palette.accent;
+        let (status_glyph, status_word, status_color) = worker_status_badge(v.state);
+        let dashed = !n.live;
+        let side = if n.live { "│" } else { "┆" };
+        let interior = w.saturating_sub(2);
+        let role_for_node = Role::Family(Family::from_model(v.model.as_deref()));
+
+        if stage == Stage::Mark {
+            let glyph = match v.state {
+                AgentState::Running => "■",
+                AgentState::Completed | AgentState::Unknown => "□",
+                AgentState::Interrupted => "×",
+            };
+            grid.write(x, y, glyph);
+            push_highlight(
+                highlights,
+                screen_y,
+                x,
+                y,
+                1,
+                role_for_node,
+                accent,
+                n.live,
+            );
+            return;
+        }
+
+        if stage == Stage::DescriptionOnly {
+            let (top, _) = top_border(w, &[], None, dashed);
+            let bottom = bottom_border(w, dashed);
+            let text_w = interior.saturating_sub(3);
+            let short_name = abbreviate(&label, text_w);
+            let mut m = LineBuilder::new();
+            m.fixed(" ").fixed(status_glyph).fixed(" ");
+            abbreviated_data(&mut m, &short_name);
+            let mid = box_line(m, interior, side);
+            let lines = [top, mid, bottom];
+            for (k, l) in lines.iter().enumerate() {
+                grid.write(x, y + k, l);
+                for (c, lw) in stroke_runs(l) {
+                    push_highlight(
+                        highlights,
+                        screen_y,
+                        x + c,
+                        y + k,
+                        lw,
+                        role_for_node,
+                        accent,
+                        false,
+                    );
+                }
+            }
+            push_highlight(
+                highlights,
+                screen_y,
+                x + 2,
+                y + 1,
+                1,
+                if n.live { Role::Running } else { Role::Dim },
+                status_color,
+                n.live,
+            );
+            let name_w = fixed_width(&short_name);
+            push_highlight(
+                highlights,
+                screen_y,
+                x + 4,
+                y + 1,
+                name_w,
+                role_for_node,
+                accent,
+                n.live,
+            );
+            return;
+        }
+
+        if stage == Stage::NoName {
+            // Compact 3-line card: `│ [2-cell mini-bee] ● name │`
+            let (top, _) = top_border(w, &[], None, dashed);
+            let bottom = bottom_border(w, dashed);
+            let prefix_len = 1 + MINI_BEE_WIDTH + 1;
+            let text_w = interior.saturating_sub(prefix_len + 2);
+            let short_name = abbreviate(&label, text_w);
+            let pad = " ".repeat(prefix_len);
+            let mut m = LineBuilder::new();
+            m.fixed(&pad).fixed(status_glyph).fixed(" ");
+            abbreviated_data(&mut m, &short_name);
+            let mid = box_line(m, interior, side);
+            let lines = [top, mid, bottom];
+            for (k, l) in lines.iter().enumerate() {
+                grid.write(x, y + k, l);
+                for (c, lw) in stroke_runs(l) {
+                    push_highlight(
+                        highlights,
+                        screen_y,
+                        x + c,
+                        y + k,
+                        lw,
+                        role_for_node,
+                        accent,
+                        false,
+                    );
+                }
+            }
+            let mini = render_mini_bee(
+                BeeKind::Worker {
+                    state: v.state,
+                    tick: self.i.tick,
+                },
+                palette,
+            );
+            write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1, &mini);
+            let status_col = x + 1 + prefix_len;
+            push_highlight(
+                highlights,
+                screen_y,
+                status_col,
+                y + 1,
+                1,
+                if n.live { Role::Running } else { Role::Dim },
+                status_color,
+                n.live,
+            );
+            let name_w = fixed_width(&short_name);
+            push_highlight(
+                highlights,
+                screen_y,
+                status_col + 2,
+                y + 1,
+                name_w,
+                role_for_node,
+                accent,
+                n.live,
+            );
+            return;
+        }
+
+        // Stage::Full — 5-line Swarm Worker Bee Card with 7x3 half-block pixel-art bee!
+        let (top, _) = top_border(w, &[], None, dashed);
+        let bottom = bottom_border(w, dashed);
+        let prefix_len = 1 + SPRITE_WIDTH + 1; // ` ` + 7-col bee + ` `
+        let text_w = interior.saturating_sub(prefix_len);
+        let pad = " ".repeat(prefix_len);
+
+        // Interior row 0: worker roster label (bold in worker color).
+        let name_text = abbreviate(&label, text_w);
+        let mut r0 = LineBuilder::new();
+        r0.fixed(&pad);
+        abbreviated_data(&mut r0, &name_text);
+        let line0 = box_line(r0, interior, side);
+
+        // Interior row 1: lifecycle indicator (`● working` / `○ waiting` / `× stopped` / `? unknown`).
+        let status_full = format!("{status_glyph} {status_word}");
+        let status_text = abbreviate(&status_full, text_w);
+        let mut r1 = LineBuilder::new();
+        r1.fixed(&pad).fixed(&status_text);
+        let line1 = box_line(r1, interior, side);
+
+        // Interior row 2: abbreviated model (dimmed) when present.
+        let model_text = match v.model.as_deref() {
+            Some(m) if !m.trim().is_empty() => abbreviate(&present_model(Some(m)), text_w),
+            _ => String::new(),
+        };
+        let mut r2 = LineBuilder::new();
+        r2.fixed(&pad);
+        if !model_text.is_empty() {
+            abbreviated_data(&mut r2, &model_text);
+        }
+        let line2 = box_line(r2, interior, side);
+
+        let lines = [top, line0, line1, line2, bottom];
+        for (k, l) in lines.iter().enumerate() {
+            grid.write(x, y + k, l);
+            for (c, lw) in stroke_runs(l) {
+                push_highlight(
+                    highlights,
+                    screen_y,
+                    x + c,
+                    y + k,
+                    lw,
+                    role_for_node,
+                    accent,
+                    false,
+                );
+            }
+        }
+
+        let text_col = x + 1 + prefix_len;
+        // Row 0: worker label in vibrant worker color (bold when active or waiting).
+        let name_w = fixed_width(&name_text);
+        push_highlight(
+            highlights,
+            screen_y,
+            text_col,
+            y + 1,
+            name_w,
+            role_for_node,
+            accent,
+            v.state != AgentState::Interrupted,
+        );
+        // Row 1: status indicator in lifecycle color.
+        let status_w = fixed_width(&status_text);
+        push_highlight(
+            highlights,
+            screen_y,
+            text_col,
+            y + 2,
+            status_w,
+            if n.live { Role::Running } else { Role::Dim },
+            status_color,
+            false,
+        );
+        if n.live && status_w > 0 {
+            push_highlight(
+                highlights,
+                screen_y,
+                text_col,
+                y + 2,
+                1,
+                Role::Running,
+                status_color,
+                true,
+            );
+        }
+        // Row 2: model in dim color.
+        if !model_text.is_empty() {
+            push_highlight(
+                highlights,
+                screen_y,
+                text_col,
+                y + 3,
+                fixed_width(&model_text),
+                Role::Dim,
+                self.i.theme.color(Role::Dim),
+                false,
+            );
+        }
+
+        // Overlay 7x3 half-block pixel-art worker bee sprite!
+        let sprite = render_bee(
+            BeeKind::Worker {
+                state: v.state,
+                tick: self.i.tick,
+            },
+            palette,
+        );
+        for (r, row_glyphs) in sprite.iter().enumerate() {
+            write_sprite_row(
+                grid,
+                pixel_cells,
+                screen_y,
+                x + 2,
+                y + 1 + r,
+                row_glyphs,
+            );
+        }
+    }
+
+    /// Renders a non-swarm helper subagent inside a Swarm session at `Stage::Full`
+    /// (5 lines tall so it aligns with sibling/parent Swarm worker bee cards).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_swarm_helper_full_node(
+        &self,
+        n: &Node<'_>,
+        x: usize,
+        y: usize,
+        w: usize,
+        screen_y: u16,
+        grid: &mut Grid,
+        highlights: &mut Vec<Highlight>,
+    ) {
+        let theme = &self.i.theme;
+        let family = Role::Family(Family::from_model(n.v.model.as_deref()));
+        let (base_lines, marks) = self.node_lines(n, Stage::Full, w);
+        let side = if n.live { "│" } else { "┆" };
+        let interior = w.saturating_sub(2);
+        let blank = finished_box_line(String::new(), interior, side);
+        let mut lines = Vec::with_capacity(SPRITE_HEIGHT + BORDER_LINES as usize);
+        if let Some(top) = base_lines.first() {
+            lines.push(top.clone());
+        }
+        lines.push(blank.clone());
+        if let Some(mid) = base_lines.get(1) {
+            lines.push(mid.clone());
+        }
+        lines.push(blank);
+        if let Some(bot) = base_lines.last() {
+            lines.push(bot.clone());
+        }
+
+        for (k, l) in lines.iter().enumerate() {
+            grid.write(x, y + k, l);
+        }
+        if n.live {
+            for (k, l) in lines.iter().enumerate() {
+                for (c, lw) in stroke_runs(l) {
+                    push_highlight(
+                        highlights,
+                        screen_y,
+                        x + c,
+                        y + k,
+                        lw,
+                        family,
+                        theme.color(family),
+                        false,
+                    );
+                }
+            }
+        } else {
+            for k in 0..lines.len() {
+                push_highlight(
+                    highlights,
+                    screen_y,
+                    x,
+                    y + k,
+                    w,
+                    Role::Dim,
+                    theme.color(Role::Dim),
+                    false,
+                );
+            }
+        }
+        for (k, c, lw, role) in marks {
+            let mapped_k = if k == 0 { 0 } else { k + 1 };
+            let p = role.unwrap_or(family);
+            push_highlight(
+                highlights,
+                screen_y,
+                x + c,
+                y + mapped_k,
+                lw,
+                p,
+                theme.color(p),
+                false,
+            );
         }
     }
 
@@ -798,19 +1658,112 @@ fn choose(plans: Vec<Plan>) -> Option<Plan> {
     plans.into_iter().find(|p| p.stage == target)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_highlight(
+    highlights: &mut Vec<Highlight>,
+    screen_y: u16,
+    x: usize,
+    y: usize,
+    width: usize,
+    role: Role,
+    color: Color,
+    bold: bool,
+) {
+    if width == 0 {
+        return;
+    }
+    highlights.push(Highlight {
+        x: x as u16,
+        y: screen_y + y as u16,
+        width: width as u16,
+        role,
+        color,
+        bold,
+    });
+}
+
+fn write_sprite_row(
+    grid: &mut Grid,
+    pixel_cells: &mut Vec<PixelCell>,
+    screen_y: u16,
+    x0: usize,
+    y: usize,
+    glyphs: &[SpriteGlyph],
+) {
+    if y >= grid.rows {
+        return;
+    }
+    for (dx, g) in glyphs.iter().enumerate() {
+        let x = x0 + dx;
+        if x >= grid.cols {
+            break;
+        }
+        grid.write_char(x, y, g.ch);
+        if let Some(fg) = g.fg {
+            pixel_cells.push(PixelCell {
+                x: x as u16,
+                y: screen_y + y as u16,
+                fg,
+                bg: g.bg,
+            });
+        }
+    }
+}
+
+/// Cell column of the first occurrence of `target` in `line`.
+fn cell_of_char(line: &str, target: char) -> Option<usize> {
+    let mut x = 0;
+    for (g, w) in graphemes_with_width(line) {
+        if g.chars().count() == 1 && g.starts_with(target) {
+            return Some(x);
+        }
+        x += w;
+    }
+    None
+}
+
+/// All agent IDs to retain in Swarm mode: every running agent, every swarm
+/// worker (working, waiting, stopped, or unknown), and all of their ancestors.
+fn swarm_keep_set(tree: &Tree) -> BTreeSet<AgentId> {
+    let mut keep = BTreeSet::new();
+    for agent in tree.agents() {
+        if agent.state == AgentState::Running || is_swarm_worker(agent) {
+            if let Some(path) = tree.path_to(&agent.id) {
+                for ancestor in path {
+                    keep.insert(ancestor.id.clone());
+                }
+            } else {
+                keep.insert(agent.id.clone());
+            }
+        }
+    }
+    keep
+}
+
+fn swarm_priority(state: AgentState) -> u8 {
+    match state {
+        AgentState::Running => 0,
+        AgentState::Completed => 1,
+        AgentState::Unknown => 2,
+        AgentState::Interrupted => 3,
+    }
+}
+
 fn descend<'a>(
     tree: &'a Tree,
     parent: &Parent,
     parent_idx: Option<usize>,
     column: usize,
-    passthrough: &BTreeSet<AgentId>,
+    keep: &BTreeSet<AgentId>,
+    swarm: bool,
     out: &mut Vec<Node<'a>>,
 ) {
     for child in tree.children(parent) {
         let live = child.state == AgentState::Running;
-        if !live && !passthrough.contains(&child.id) {
+        if !live && !keep.contains(&child.id) {
             continue;
         }
+        let target = live || (swarm && is_swarm_worker(child));
         let idx = out.len();
         out.push(Node {
             v: child,
@@ -818,6 +1771,7 @@ fn descend<'a>(
             children: Vec::new(),
             column,
             live,
+            target,
         });
         if let Some(p) = parent_idx {
             out[p].children.push(idx);
@@ -827,7 +1781,8 @@ fn descend<'a>(
             &Parent::Agent(child.id.clone()),
             Some(idx),
             column + 1,
-            passthrough,
+            keep,
+            swarm,
             out,
         );
     }
@@ -1068,10 +2023,14 @@ fn children_height(nodes: &[Node<'_>], admitted: &[bool], h: usize) -> usize {
 /// together with the ancestors that are missing (a passthrough node never comes in alone).
 /// What does not fit is **skipped**, and the next candidate is tried: it fits what
 /// still fits instead of dropping the next sibling's branch (finding 11).
-fn admit(nodes: &[Node<'_>], columns: usize, h: usize, lines: usize) -> Vec<bool> {
+fn admit(nodes: &[Node<'_>], columns: usize, h: usize, lines: usize, swarm: bool) -> Vec<bool> {
     let mut admitted = vec![false; nodes.len()];
-    let mut order: Vec<usize> = (0..nodes.len()).filter(|&u| nodes[u].live).collect();
-    order.sort_by_key(|&u| (nodes[u].column, u));
+    let mut order: Vec<usize> = (0..nodes.len()).filter(|&u| nodes[u].target).collect();
+    if swarm {
+        order.sort_by_key(|&u| (nodes[u].column, swarm_priority(nodes[u].v.state), u));
+    } else {
+        order.sort_by_key(|&u| (nodes[u].column, u));
+    }
     for u in order {
         if nodes[u].column > columns || admitted[u] {
             continue;
@@ -1218,6 +2177,12 @@ impl Grid {
         let mut cells = Vec::new();
         cells.resize_with(cols * rows, || Cell::Empty);
         Self { cols, rows, cells }
+    }
+
+    fn write_char(&mut self, x: usize, y: usize, c: char) {
+        if y < self.rows && x < self.cols {
+            self.cells[y * self.cols + x] = Cell::C(c);
+        }
     }
 
     fn write(&mut self, x0: usize, y: usize, text: &str) {
