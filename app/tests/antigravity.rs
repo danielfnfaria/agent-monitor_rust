@@ -27,6 +27,13 @@ const AGY_NESTED_CHILD: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const AGY_NESTED_KILLED: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const AGY_NESTED_LEAF: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
+const AGY_SWARM_MAIN: &str = "90000000-0000-4000-8000-000000000000";
+const AGY_SWARM_KILLED: &str = "90000000-0000-4000-8000-000000000001";
+const AGY_SWARM_MONITOR: &str = "90000000-0000-4000-8000-000000000002";
+const AGY_SWARM_DEV: &str = "90000000-0000-4000-8000-000000000003";
+const AGY_SWARM_HELPER: &str = "90000000-0000-4000-8000-000000000004";
+const AGY_SWARM_SUB: &str = "90000000-0000-4000-8000-000000000005";
+
 #[test]
 fn discovery_resolves_antigravity_by_project_session_and_file() {
     let tmp = TempDir::new();
@@ -585,4 +592,285 @@ gemini_flash = "green"
     assert_eq!(agy_default_frame.bands[0].foreground, Color::Black);
     // Bottom status bar keeps the neutral bar_background (Black).
     assert_eq!(agy_default_frame.bands[1].background, Color::Black);
+}
+
+#[test]
+fn observer_tracks_antigravity_swarm_workers_lifecycle_and_nesting() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("agy");
+    copy_dir(&fixture("agy_swarm"), &root);
+    for id in [
+        AGY_SWARM_MAIN,
+        AGY_SWARM_KILLED,
+        AGY_SWARM_MONITOR,
+        AGY_SWARM_DEV,
+        AGY_SWARM_HELPER,
+        AGY_SWARM_SUB,
+    ] {
+        mtime_ago(&antigravity_transcript_path(&root, id), 2);
+    }
+
+    let chosen = resolve_antigravity(
+        &root,
+        &Request {
+            current_dir: PathBuf::from("/Users/dev/proj-swarm"),
+            ..Request::default()
+        },
+    )
+    .unwrap();
+
+    let (mut poller, mut observer) = Observer::start_for_session(
+        &chosen,
+        Duration::from_millis(50),
+        STALENESS_INTERVAL,
+        DEFAULT_LOG_CAP,
+    )
+    .unwrap();
+
+    // `[board] the latest message is #4` SYSTEM_MESSAGE is recognized cleanly.
+    assert_eq!(observer.state().unrecognized(), 0);
+    assert_eq!(observer.malformed(), 0);
+
+    let tree = observer.tree(now());
+    assert_eq!(tree.len(), 5, "3 depth-1 workers + 2 depth-2 children");
+
+    // 1. Killed worker (`code-scout`) transitions to Interrupted even though it had called `swarm_wait`.
+    let scout = tree
+        .agent(&AgentId::new(AGY_SWARM_KILLED))
+        .expect("code-scout");
+    assert_eq!(scout.state, AgentState::Interrupted);
+    assert_eq!(scout.kind.as_deref(), Some("swarm"));
+    assert_eq!(scout.description.as_deref(), Some("code-scout"));
+    assert_eq!(scout.model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(scout.parent, Parent::Session);
+    assert!(!scout.assumed_parent);
+    assert_eq!(scout.depth, 1);
+
+    // 2. Waiting worker (`monitor`, parked on `swarm_wait` even with a daemon cron) is Completed.
+    let monitor = tree
+        .agent(&AgentId::new(AGY_SWARM_MONITOR))
+        .expect("monitor");
+    assert_eq!(monitor.state, AgentState::Completed);
+    assert_eq!(monitor.kind.as_deref(), Some("swarm"));
+    assert_eq!(monitor.description.as_deref(), Some("monitor"));
+    assert_eq!(
+        monitor.model.as_deref(),
+        Some("gemini-4-hydrogen-tiered-high")
+    );
+    assert_eq!(monitor.parent, Parent::Session);
+    assert!(!monitor.assumed_parent);
+
+    // 3. Actively working worker (`discovery-dev`) is Running at depth 1.
+    let dev = tree
+        .agent(&AgentId::new(AGY_SWARM_DEV))
+        .expect("discovery-dev");
+    assert_eq!(dev.state, AgentState::Running);
+    assert_eq!(dev.kind.as_deref(), Some("swarm"));
+    assert_eq!(dev.description.as_deref(), Some("discovery-dev"));
+    assert_eq!(dev.model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(dev.parent, Parent::Session);
+    assert!(!dev.assumed_parent);
+    assert_eq!(dev.depth, 1);
+
+    // 4. Nested swarm helper (`helper-auditor`) spawned by `discovery-dev` appears at depth 2.
+    let helper = tree
+        .agent(&AgentId::new(AGY_SWARM_HELPER))
+        .expect("helper-auditor");
+    assert_eq!(helper.state, AgentState::Running);
+    assert_eq!(helper.kind.as_deref(), Some("swarm"));
+    assert_eq!(helper.description.as_deref(), Some("helper-auditor"));
+    assert_eq!(
+        helper.model.as_deref(),
+        Some("gemini-4-hydrogen-tiered-high")
+    );
+    assert_eq!(helper.parent, Parent::Agent(AgentId::new(AGY_SWARM_DEV)));
+    assert!(!helper.assumed_parent);
+    assert_eq!(helper.depth, 2);
+
+    // 5. Nested `invoke_subagent` child (`Path Verifier`) spawned by `discovery-dev` appears at depth 2.
+    let sub = tree
+        .agent(&AgentId::new(AGY_SWARM_SUB))
+        .expect("sub-verifier");
+    assert_eq!(sub.state, AgentState::Running);
+    assert_eq!(sub.kind.as_deref(), Some("research"));
+    assert_eq!(sub.description.as_deref(), Some("Path Verifier"));
+    assert_eq!(sub.model.as_deref(), Some("gemini-2.5-flash"));
+    assert_eq!(sub.parent, Parent::Agent(AgentId::new(AGY_SWARM_DEV)));
+    assert!(!sub.assumed_parent);
+    assert_eq!(sub.depth, 2);
+
+    // Counts: running=3 (dev, helper, sub), completed=1 (monitor), interrupted=1 (code-scout).
+    let counts = tree.counts();
+    assert_eq!(
+        (
+            counts.running,
+            counts.completed,
+            counts.interrupted,
+            counts.unknown
+        ),
+        (3, 1, 1, 0)
+    );
+
+    // 6. TUI renders the active swarm tree with roster names and zero unrecognized lines.
+    {
+        use app::tui::layout::{Snapshot, View, layout};
+        use app::tui::theme::Theme;
+        let snap =
+            Snapshot::from_observer(&observer, Theme::default(), View::default(), now(), None);
+        let frame = layout(&snap, 140, 30);
+        let text = frame.total_text();
+        assert!(
+            !text.contains("(no agents running)"),
+            "active swarm workers must render in tree:\n{text}"
+        );
+        assert!(
+            text.contains("discovery-dev"),
+            "tree shows discovery-dev:\n{text}"
+        );
+        assert!(
+            text.contains("helper-auditor"),
+            "tree shows nested helper-auditor:\n{text}"
+        );
+        assert!(
+            text.contains("active 3 · done 1 · stopped 1"),
+            "footer reflects swarm counts:\n{text}"
+        );
+        assert!(
+            text.contains("unrecognized lines 0"),
+            "footer reports zero unrecognized lines:\n{text}"
+        );
+    }
+
+    // 7. Waking `monitor` with a cron tick transitions it back to Running; next `swarm_wait` returns it to Completed.
+    let monitor_path = antigravity_transcript_path(&root, AGY_SWARM_MONITOR);
+    append(
+        &monitor_path,
+        "{\"step_index\":5,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-11-30T11:19:00Z\",\"content\":\"<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-30T11:19:00Z sender=90000000-0000-4000-8000-000000000002/task-2 content=[monitor] tick\\n</SYSTEM_MESSAGE>\"}\n",
+    );
+    observer.update(poller.poll().unwrap());
+    assert_eq!(
+        observer
+            .tree(now())
+            .agent(&AgentId::new(AGY_SWARM_MONITOR))
+            .unwrap()
+            .state,
+        AgentState::Running,
+        "woken swarm worker transitions back to Running"
+    );
+
+    append(
+        &monitor_path,
+        "{\"step_index\":6,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-30T11:19:02Z\",\"model\":\"gemini-4-hydrogen-tiered-high\",\"tool_calls\":[{\"name\":\"swarm_wait\",\"args\":{\"mentions_only\":\"true\",\"since\":\"8\"}}]}\n",
+    );
+    observer.update(poller.poll().unwrap());
+    assert_eq!(
+        observer
+            .tree(now())
+            .agent(&AgentId::new(AGY_SWARM_MONITOR))
+            .unwrap()
+            .state,
+        AgentState::Completed,
+        "worker calling swarm_wait returns to Completed"
+    );
+
+    // 8. Killing `discovery-dev` marks it Interrupted and interrupts its non-swarm subagent,
+    //    while its swarm helper (`helper-auditor`) stays Running (making `discovery-dev` a passthrough path).
+    let main_path = antigravity_transcript_path(&root, AGY_SWARM_MAIN);
+    append(
+        &main_path,
+        "{\"step_index\":10,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-30T11:19:10Z\",\"content\":\"Created At: 2026-11-30T08:19:10-03:00\\n{\\\"status\\\":\\\"killed\\\",\\\"name\\\":\\\"discovery-dev\\\"}\"}\n",
+    );
+    observer.update(poller.poll().unwrap());
+    let after_kill = observer.tree(now());
+    assert_eq!(
+        after_kill
+            .agent(&AgentId::new(AGY_SWARM_DEV))
+            .unwrap()
+            .state,
+        AgentState::Interrupted
+    );
+    assert_eq!(
+        after_kill
+            .agent(&AgentId::new(AGY_SWARM_SUB))
+            .unwrap()
+            .state,
+        AgentState::Interrupted,
+        "non-swarm subagent of killed worker is interrupted"
+    );
+    assert_eq!(
+        after_kill
+            .agent(&AgentId::new(AGY_SWARM_HELPER))
+            .unwrap()
+            .state,
+        AgentState::Running,
+        "swarm helper survives killing its adder"
+    );
+    assert!(
+        after_kill.is_path(&AgentId::new(AGY_SWARM_DEV)),
+        "stopped discovery-dev stays on path to live swarm helper"
+    );
+}
+
+#[test]
+fn observer_tracks_batch_swarm_add_workers() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("agy");
+    let main_id = "91000000-0000-4000-8000-000000000000";
+    let w1_id = "91000000-0000-4000-8000-000000000001";
+    let w2_id = "91000000-0000-4000-8000-000000000002";
+
+    let main_path = antigravity_transcript_path(&root, main_id);
+    std::fs::create_dir_all(main_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        root.join("history.jsonl"),
+        format!("{{\"display\":\"/swarm shard\",\"timestamp\":1796037200000,\"workspace\":\"/Users/dev/proj-batch\",\"conversationId\":\"{main_id}\"}}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &main_path,
+        format!(
+            "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-11-30T11:20:00Z\",\"content\":\"<USER_REQUEST>\\n/swarm shard\\n</USER_REQUEST>\"}}\n\
+             {{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-30T11:20:01Z\",\"model\":\"gemini-4-neon-high\",\"tool_calls\":[{{\"name\":\"swarm\",\"args\":{{\"action\":\"\\\"add\\\"\",\"name\":\"\\\"shard\\\"\",\"tasks\":\"[\\\"a\\\",\\\"b\\\"]\"}}}}]}}\n\
+             {{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-11-30T11:20:02Z\",\"content\":\"Created At: 2026-11-30T08:20:02-03:00\\n{{\\\"status\\\":\\\"added\\\",\\\"model\\\":\\\"gemini-4-neon-high\\\",\\\"workers\\\":[{{\\\"name\\\":\\\"shard-1\\\",\\\"conversation_id\\\":\\\"{w1_id}\\\"}},{{\\\"name\\\":\\\"shard-2\\\",\\\"conversation_id\\\":\\\"{w2_id}\\\"}}]}}\"}}\n"
+        ),
+    )
+    .unwrap();
+    for wid in [w1_id, w2_id] {
+        let p = antigravity_transcript_path(&root, wid);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-11-30T11:20:03Z\",\"content\":\"Start shard\"}\n",
+        )
+        .unwrap();
+        mtime_ago(&p, 2);
+    }
+    mtime_ago(&main_path, 2);
+
+    let chosen = resolve_antigravity(
+        &root,
+        &Request {
+            current_dir: PathBuf::from("/Users/dev/proj-batch"),
+            ..Request::default()
+        },
+    )
+    .unwrap();
+    let (_poller, observer) = Observer::start_for_session(
+        &chosen,
+        Duration::from_millis(50),
+        STALENESS_INTERVAL,
+        DEFAULT_LOG_CAP,
+    )
+    .unwrap();
+    let tree = observer.tree(now());
+    assert_eq!(tree.len(), 2);
+    for (wid, expected_name) in [(w1_id, "shard-1"), (w2_id, "shard-2")] {
+        let node = tree.agent(&AgentId::new(wid)).expect(expected_name);
+        assert_eq!(node.state, AgentState::Running);
+        assert_eq!(node.kind.as_deref(), Some("swarm"));
+        assert_eq!(node.description.as_deref(), Some(expected_name));
+        assert_eq!(node.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(node.parent, Parent::Session);
+        assert!(!node.assumed_parent);
+    }
 }

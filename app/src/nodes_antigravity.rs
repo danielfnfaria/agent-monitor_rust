@@ -25,6 +25,15 @@ struct PendingInvoke {
 }
 
 #[derive(Debug, Clone)]
+struct PendingSwarmAdd {
+    tool_use: ToolUseId,
+    timestamp: DateTime<Utc>,
+    base_name: Option<String>,
+    model: Option<String>,
+    is_batch: bool,
+}
+
+#[derive(Debug, Clone)]
 struct TrackedSubagent {
     id: AgentId,
     parent: Option<AgentId>,
@@ -32,21 +41,25 @@ struct TrackedSubagent {
     tool_use_id: Option<ToolUseId>,
     kind: Option<String>,
     description: Option<String>,
+    swarm_name: Option<String>,
+    is_swarm: bool,
     requested_model: Option<String>,
     observed_model: Option<String>,
     spawn_time: DateTime<Utc>,
     turn_closed: bool,
+    waiting: bool,
     open_tasks: HashSet<String>,
     interrupted: bool,
     transcript: PathBuf,
 }
 
-/// Tracks subagents discovered from Antigravity transcript signals.
+/// Tracks subagents and swarm workers discovered from Antigravity transcript signals.
 #[derive(Debug)]
 pub struct AntigravityTracker {
     /// Equivalent of `~/.gemini/antigravity-cli` (parent of `brain/`).
     root: Option<PathBuf>,
     pending: HashMap<Origin, VecDeque<PendingInvoke>>,
+    pending_swarm_adds: HashMap<Origin, VecDeque<PendingSwarmAdd>>,
     children: BTreeMap<AgentId, TrackedSubagent>,
 }
 
@@ -55,21 +68,25 @@ impl AntigravityTracker {
         Self {
             root,
             pending: HashMap::new(),
+            pending_swarm_adds: HashMap::new(),
             children: BTreeMap::new(),
         }
     }
 
     pub fn discard_origin(&mut self, origin: &Origin) {
         self.pending.remove(origin);
+        self.pending_swarm_adds.remove(origin);
         match origin {
             Origin::Main => {
                 self.children.clear();
                 self.pending.clear();
+                self.pending_swarm_adds.clear();
             }
             Origin::Subagent(id) => {
                 if let Some(child) = self.children.get_mut(id) {
                     child.observed_model = None;
                     child.turn_closed = false;
+                    child.waiting = false;
                     child.open_tasks.clear();
                     child.interrupted = false;
                 }
@@ -121,6 +138,8 @@ impl AntigravityTracker {
                                 tool_use_id: invoke.as_ref().map(|i| i.tool_use.clone()),
                                 kind: invoke.as_ref().and_then(|i| i.kind.clone()),
                                 description: invoke.as_ref().and_then(|i| i.description.clone()),
+                                swarm_name: None,
+                                is_swarm: false,
                                 requested_model: invoke.as_ref().and_then(|i| i.model.clone()),
                                 observed_model: None,
                                 spawn_time: invoke
@@ -128,6 +147,7 @@ impl AntigravityTracker {
                                     .map(|i| i.timestamp)
                                     .unwrap_or(*timestamp),
                                 turn_closed: false,
+                                waiting: false,
                                 open_tasks: HashSet::new(),
                                 interrupted: false,
                                 transcript,
@@ -147,6 +167,105 @@ impl AntigravityTracker {
                         }
                     }
                 }
+                AntigravitySignal::SwarmAddRequested {
+                    tool_use,
+                    timestamp,
+                    name,
+                    model,
+                    is_batch,
+                } => {
+                    self.pending_swarm_adds
+                        .entry(origin.clone())
+                        .or_default()
+                        .push_back(PendingSwarmAdd {
+                            tool_use: tool_use.clone(),
+                            timestamp: *timestamp,
+                            base_name: name.clone(),
+                            model: model.clone(),
+                            is_batch: *is_batch,
+                        });
+                }
+                AntigravitySignal::SwarmWorkerAdded {
+                    child_id,
+                    name,
+                    model,
+                    timestamp,
+                } => {
+                    let pending = self.take_pending_swarm_add(origin, name.as_deref());
+                    let Some(root) = &self.root else {
+                        continue;
+                    };
+                    let transcript = antigravity_transcript_path(root, child_id.as_str());
+                    let parent = match origin {
+                        Origin::Main => None,
+                        Origin::Subagent(pid) => Some(pid.clone()),
+                    };
+                    let resolved_name = name
+                        .clone()
+                        .or_else(|| pending.as_ref().and_then(|p| p.base_name.clone()));
+                    let resolved_model = model
+                        .clone()
+                        .or_else(|| pending.as_ref().and_then(|p| p.model.clone()));
+                    let entry =
+                        self.children
+                            .entry(child_id.clone())
+                            .or_insert_with(|| TrackedSubagent {
+                                id: child_id.clone(),
+                                parent: parent.clone(),
+                                parent_origin: origin.clone(),
+                                tool_use_id: pending.as_ref().map(|p| p.tool_use.clone()),
+                                kind: Some("swarm".to_owned()),
+                                description: resolved_name.clone(),
+                                swarm_name: resolved_name.clone(),
+                                is_swarm: true,
+                                requested_model: resolved_model.clone(),
+                                observed_model: None,
+                                spawn_time: pending
+                                    .as_ref()
+                                    .map(|p| p.timestamp)
+                                    .unwrap_or(*timestamp),
+                                turn_closed: false,
+                                waiting: false,
+                                open_tasks: HashSet::new(),
+                                interrupted: false,
+                                transcript,
+                            });
+                    entry.is_swarm = true;
+                    if entry.kind.is_none() {
+                        entry.kind = Some("swarm".to_owned());
+                    }
+                    if entry.tool_use_id.is_none() {
+                        entry.tool_use_id = pending.map(|p| p.tool_use);
+                    }
+                    if entry.description.is_none() {
+                        entry.description = resolved_name.clone();
+                    }
+                    if entry.swarm_name.is_none() {
+                        entry.swarm_name = resolved_name;
+                    }
+                    if entry.requested_model.is_none() {
+                        entry.requested_model = resolved_model;
+                    }
+                }
+                AntigravitySignal::SwarmWorkerKilled { name, child_id } => {
+                    self.kill_swarm_worker(name.as_deref(), child_id.as_ref());
+                }
+                AntigravitySignal::SwarmWorkerModelChanged { name, model } => {
+                    for child in self.children.values_mut() {
+                        if child.swarm_name.as_deref() == Some(name.as_str()) && !child.interrupted
+                        {
+                            child.observed_model = Some(model.clone());
+                        }
+                    }
+                }
+                AntigravitySignal::SwarmWaiting => {
+                    if let Origin::Subagent(id) = origin {
+                        if let Some(child) = self.children.get_mut(id) {
+                            child.turn_closed = true;
+                            child.waiting = true;
+                        }
+                    }
+                }
                 AntigravitySignal::SubagentsKilled { child_ids } => {
                     self.interrupt_subtrees(child_ids.clone());
                 }
@@ -154,7 +273,7 @@ impl AntigravityTracker {
                     let direct: Vec<AgentId> = self
                         .children
                         .values()
-                        .filter(|c| &c.parent_origin == origin)
+                        .filter(|c| &c.parent_origin == origin && !c.is_swarm)
                         .map(|c| c.id.clone())
                         .collect();
                     self.interrupt_subtrees(direct);
@@ -163,6 +282,7 @@ impl AntigravityTracker {
                     if let Origin::Subagent(id) = origin {
                         if let Some(child) = self.children.get_mut(id) {
                             child.turn_closed = false;
+                            child.waiting = false;
                         }
                     }
                 }
@@ -178,6 +298,7 @@ impl AntigravityTracker {
                         if let Some(child) = self.children.get_mut(id) {
                             child.open_tasks.insert(task_id.clone());
                             child.turn_closed = false;
+                            child.waiting = false;
                         }
                     }
                 }
@@ -206,6 +327,80 @@ impl AntigravityTracker {
         }
     }
 
+    fn take_pending_swarm_add(
+        &mut self,
+        origin: &Origin,
+        worker_name: Option<&str>,
+    ) -> Option<PendingSwarmAdd> {
+        let queue = self.pending_swarm_adds.get_mut(origin)?;
+        if let Some(wn) = worker_name {
+            if let Some(idx) = queue
+                .iter()
+                .position(|p| p.base_name.as_deref() == Some(wn))
+            {
+                return if queue[idx].is_batch {
+                    Some(queue[idx].clone())
+                } else {
+                    queue.remove(idx)
+                };
+            }
+            if let Some(idx) = queue.iter().position(|p| {
+                p.is_batch
+                    && p.base_name.as_deref().is_some_and(|base| {
+                        wn.strip_prefix(base)
+                            .is_some_and(|rest| rest.starts_with('-'))
+                    })
+            }) {
+                return Some(queue[idx].clone());
+            }
+        }
+        if let Some(idx) = queue.iter().position(|p| p.base_name.is_none()) {
+            return if queue[idx].is_batch {
+                Some(queue[idx].clone())
+            } else {
+                queue.remove(idx)
+            };
+        }
+        None
+    }
+
+    /// Permanently marks a killed swarm worker as interrupted (even if it was
+    /// parked in `swarm_wait`). Killing a swarm worker does not kill its swarm
+    /// helpers, but any non-swarm `invoke_subagent` descendants are interrupted.
+    fn kill_swarm_worker(&mut self, name: Option<&str>, child_id: Option<&AgentId>) {
+        let targets: Vec<AgentId> = if let Some(id) = child_id {
+            self.children
+                .contains_key(id)
+                .then(|| vec![id.clone()])
+                .unwrap_or_default()
+        } else if let Some(n) = name {
+            self.children
+                .values()
+                .filter(|c| c.swarm_name.as_deref() == Some(n))
+                .map(|c| c.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut non_swarm_descendants = Vec::new();
+        for id in targets {
+            if let Some(child) = self.children.get_mut(&id) {
+                child.interrupted = true;
+                child.open_tasks.clear();
+            }
+            non_swarm_descendants.extend(
+                self.children
+                    .values()
+                    .filter(|c| c.parent.as_ref() == Some(&id) && !c.is_swarm)
+                    .map(|c| c.id.clone()),
+            );
+        }
+        if !non_swarm_descendants.is_empty() {
+            self.interrupt_subtrees(non_swarm_descendants);
+        }
+    }
+
     /// Marks every non-completed agent in `roots` and all of their non-completed
     /// descendants as interrupted (Antigravity's `kill` / `kill_all` kills
     /// descendants too, while already-completed agents keep their completed state).
@@ -217,7 +412,7 @@ impl AntigravityTracker {
                 continue;
             }
             if let Some(child) = self.children.get_mut(&id) {
-                let completed = child.turn_closed && child.open_tasks.is_empty();
+                let completed = (child.turn_closed && child.open_tasks.is_empty()) || child.waiting;
                 if !completed {
                     child.interrupted = true;
                     child.open_tasks.clear();
@@ -226,7 +421,7 @@ impl AntigravityTracker {
             let next: Vec<AgentId> = self
                 .children
                 .values()
-                .filter(|c| c.parent.as_ref() == Some(&id))
+                .filter(|c| c.parent.as_ref() == Some(&id) && !c.is_swarm)
                 .map(|c| c.id.clone())
                 .collect();
             queue.extend(next);
@@ -260,7 +455,8 @@ impl AntigravityTracker {
                             depth: None,
                             parent: child.parent.clone(),
                             model,
-                            finished: (child.turn_closed && child.open_tasks.is_empty())
+                            finished: ((child.turn_closed && child.open_tasks.is_empty())
+                                || child.waiting)
                                 .then_some(true),
                             stopped_by_user: child.interrupted.then_some(true),
                         }),

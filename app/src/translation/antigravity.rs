@@ -39,6 +39,28 @@ pub enum AntigravitySignal {
         child_ids: Vec<AgentId>,
     },
     SubagentsKilledAll,
+    SwarmAddRequested {
+        tool_use: ToolUseId,
+        timestamp: DateTime<Utc>,
+        name: Option<String>,
+        model: Option<String>,
+        is_batch: bool,
+    },
+    SwarmWorkerAdded {
+        child_id: AgentId,
+        name: Option<String>,
+        model: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+    SwarmWorkerKilled {
+        name: Option<String>,
+        child_id: Option<AgentId>,
+    },
+    SwarmWorkerModelChanged {
+        name: String,
+        model: String,
+    },
+    SwarmWaiting,
     TurnOpened,
     TurnClosed,
     BackgroundTaskStarted(String),
@@ -126,14 +148,24 @@ impl AntigravityTranslator {
                     }
                 }
             }
-            LineStatus::UnknownType => {
-                self.unrecognized += 1;
-            }
             LineStatus::Malformed => {
                 self.malformed += 1;
             }
         }
         out
+    }
+
+    /// Builds a `ToolUseId` scoped to this conversation so sibling/child transcripts
+    /// (whose `step_index` also starts at 0) never collide in `SessionState::calls`.
+    fn tool_use_id(&self, step_num: u64, call_idx: Option<usize>) -> ToolUseId {
+        match (&self.context.session, call_idx) {
+            (Some(s), Some(idx)) => {
+                ToolUseId::new(format!("{}:step-{step_num}-call-{idx}", s.as_str()))
+            }
+            (Some(s), None) => ToolUseId::new(format!("{}:step-{step_num}", s.as_str())),
+            (None, Some(idx)) => ToolUseId::new(format!("step-{step_num}-call-{idx}")),
+            (None, None) => ToolUseId::new(format!("step-{step_num}")),
+        }
     }
 
     fn translate_user_input(
@@ -198,12 +230,13 @@ impl AntigravityTranslator {
             }
             let step_num = step_index.unwrap_or(0);
             let mut emitted_call = false;
+            let mut has_swarm_wait = false;
             for (idx, call) in calls.iter().enumerate() {
                 let Some(name) = call.get("name").and_then(Value::as_str) else {
                     continue;
                 };
                 emitted_call = true;
-                let tool_use = ToolUseId::new(format!("step-{step_num}-call-{idx}"));
+                let tool_use = self.tool_use_id(step_num, Some(idx));
                 let args = call.get("args");
                 if name == "invoke_subagent" {
                     let kind = args.and_then(|a| arg_string(a, "TypeName"));
@@ -227,7 +260,34 @@ impl AntigravityTranslator {
                         message: message.clone(),
                         tokens,
                     });
+                } else if name == "swarm"
+                    && args.and_then(|a| arg_string(a, "action")).as_deref() == Some("add")
+                {
+                    let worker_name = args.and_then(|a| arg_string(a, "name"));
+                    let req_model = args
+                        .and_then(|a| arg_string(a, "model"))
+                        .filter(|m| !m.eq_ignore_ascii_case("inherit"));
+                    let is_batch = args.is_some_and(is_batch_swarm_add);
+                    out.signals.push(AntigravitySignal::SwarmAddRequested {
+                        tool_use: tool_use.clone(),
+                        timestamp,
+                        name: worker_name.clone(),
+                        model: req_model.clone(),
+                        is_batch,
+                    });
+                    out.events.push(Event::SubagentStart {
+                        timestamp,
+                        tool_use,
+                        kind: Some("swarm".to_owned()),
+                        description: worker_name,
+                        model: req_model,
+                        message: message.clone(),
+                        tokens,
+                    });
                 } else {
+                    if name == "swarm_wait" {
+                        has_swarm_wait = true;
+                    }
                     if name == "manage_subagents" {
                         if let Some(a) = args {
                             match arg_string(a, "Action").as_deref() {
@@ -257,6 +317,10 @@ impl AntigravityTranslator {
             }
             if !emitted_call {
                 return LineStatus::Malformed;
+            }
+            if has_swarm_wait && status == Some("DONE") {
+                out.events.push(Event::TurnEnd { timestamp });
+                out.signals.push(AntigravitySignal::SwarmWaiting);
             }
             return LineStatus::Recognized(timestamp);
         }
@@ -305,11 +369,18 @@ impl AntigravityTranslator {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
 
-        if let Some(child_id) = extract_created_subagent_id(content) {
-            out.signals.push(AntigravitySignal::SubagentCreated {
-                child_id: AgentId::new(child_id),
-                timestamp,
-            });
+        let cleaned = strip_generic_timestamps(content);
+        if status != Some("ERROR") {
+            if let Some(child_id) = extract_created_subagent_id(content) {
+                out.signals.push(AntigravitySignal::SubagentCreated {
+                    child_id: AgentId::new(child_id),
+                    timestamp,
+                });
+            }
+            extract_swarm_generic_signals(cleaned, timestamp, &mut out.signals);
+            if status == Some("DONE") && is_swarm_wait_output(cleaned) {
+                out.signals.push(AntigravitySignal::SwarmWaiting);
+            }
         }
         if status == Some("RUNNING") {
             if let Some(task_id) = extract_background_task_id(content) {
@@ -323,19 +394,16 @@ impl AntigravityTranslator {
         }
 
         let summary_source = if status == Some("ERROR") {
-            error.unwrap_or_else(|| strip_generic_timestamps(content))
+            error.unwrap_or(cleaned)
+        } else if cleaned.trim().is_empty() && status == Some("RUNNING") {
+            "running in background"
         } else {
-            let cleaned = strip_generic_timestamps(content);
-            if cleaned.trim().is_empty() && status == Some("RUNNING") {
-                "running in background"
-            } else {
-                cleaned
-            }
+            cleaned
         };
         let step_num = value.get("step_index").and_then(Value::as_u64).unwrap_or(0);
         out.events.push(Event::ToolResult {
             timestamp,
-            tool_use: ToolUseId::new(format!("step-{step_num}")),
+            tool_use: self.tool_use_id(step_num, None),
             summary: summarize(summary_source),
         });
         LineStatus::Recognized(timestamp)
@@ -367,16 +435,13 @@ impl AntigravityTranslator {
             });
             return LineStatus::Recognized(timestamp);
         }
-        if content.contains("sender=") {
-            let step_num = value.get("step_index").and_then(Value::as_u64).unwrap_or(0);
-            out.events.push(Event::ToolResult {
-                timestamp,
-                tool_use: ToolUseId::new(format!("step-{step_num}")),
-                summary: summarize(strip_system_message_wrapper(content)),
-            });
-            return LineStatus::Recognized(timestamp);
-        }
-        LineStatus::UnknownType
+        let step_num = value.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+        out.events.push(Event::ToolResult {
+            timestamp,
+            tool_use: self.tool_use_id(step_num, None),
+            summary: summarize(strip_system_message_wrapper(content)),
+        });
+        LineStatus::Recognized(timestamp)
     }
 }
 
@@ -396,7 +461,6 @@ pub fn translate_line(line: &str) -> Translation {
 
 enum LineStatus {
     Recognized(DateTime<Utc>),
-    UnknownType,
     Malformed,
 }
 
@@ -456,7 +520,7 @@ fn arg_string(args: &Value, key: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-const ARGUMENT_FIELDS: [&str; 12] = [
+const ARGUMENT_FIELDS: [&str; 16] = [
     "toolSummary",
     "CommandLine",
     "Path",
@@ -469,6 +533,10 @@ const ARGUMENT_FIELDS: [&str; 12] = [
     "Action",
     "Message",
     "Url",
+    "action",
+    "name",
+    "title",
+    "text",
 ];
 
 fn tool_argument(args: &Value) -> Option<String> {
@@ -512,17 +580,25 @@ fn strip_generic_timestamps(content: &str) -> &str {
 fn strip_system_message_wrapper(content: &str) -> &str {
     const OPEN: &str = "<SYSTEM_MESSAGE>";
     const CLOSE: &str = "</SYSTEM_MESSAGE>";
-    if let Some(start) = content.find(OPEN) {
-        let after = &content[start + OPEN.len()..];
-        if let Some(end) = after.find(CLOSE) {
-            let inner = after[..end].trim();
+    // Match the last `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` block so prose preambles
+    // like `"The following is a <SYSTEM_MESSAGE> not actually sent by the user..."`
+    // are stripped cleanly.
+    if let Some(close) = content.rfind(CLOSE) {
+        let before_close = &content[..close];
+        if let Some(open) = before_close.rfind(OPEN) {
+            let inner = before_close[open + OPEN.len()..].trim();
             if !inner.is_empty() {
                 return inner;
             }
         }
-        // Fallback: if `<SYSTEM_MESSAGE>` appeared inside prose before the actual message line
-        if let Some(msg) = content.find("[Message]") {
-            return content[msg..].trim();
+    }
+    if let Some(msg) = content.find("[Message]") {
+        return content[msg..].trim();
+    }
+    if let Some(open) = content.rfind(OPEN) {
+        let after = content[open + OPEN.len()..].trim();
+        if !after.is_empty() {
+            return after;
         }
     }
     content.trim()
@@ -596,6 +672,173 @@ pub fn extract_created_subagent_id(content: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(obj_str).ok()?;
     let id = parsed.get("conversationId")?.as_str()?.trim();
     is_valid_id(id).then(|| id.to_owned())
+}
+
+fn is_batch_swarm_add(args: &Value) -> bool {
+    if let Some(n_val) = args.get("n") {
+        let n = match n_val {
+            Value::Number(num) => num.as_u64(),
+            Value::String(s) => unwrap_json_string(s).trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        if n.is_some_and(|v| v > 1) {
+            return true;
+        }
+    }
+    if let Some(tasks_val) = args.get("tasks") {
+        let has_tasks = match tasks_val {
+            Value::Array(arr) => !arr.is_empty(),
+            Value::String(s) => serde_json::from_str::<Vec<Value>>(s)
+                .ok()
+                .is_some_and(|arr| !arr.is_empty()),
+            _ => false,
+        };
+        if has_tasks {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_swarm_wait_output(cleaned: &str) -> bool {
+    let trimmed = cleaned.trim();
+    trimmed.starts_with("Waiting for ") && trimmed.contains("posted after #")
+}
+
+fn extract_conversation_id(obj: &Value) -> Option<String> {
+    let raw = obj
+        .get("conversation_id")
+        .or_else(|| obj.get("conversationId"))?
+        .as_str()?
+        .trim();
+    is_valid_id(raw).then(|| raw.to_owned())
+}
+
+fn extract_swarm_generic_signals(
+    cleaned: &str,
+    timestamp: DateTime<Utc>,
+    signals: &mut Vec<AntigravitySignal>,
+) {
+    let trimmed = cleaned.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return;
+    };
+    match &parsed {
+        Value::Object(_) => extract_swarm_object_signals(&parsed, timestamp, signals),
+        Value::Array(items) => {
+            for item in items {
+                if item.is_object() {
+                    extract_swarm_object_signals(item, timestamp, signals);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_swarm_object_signals(
+    obj: &Value,
+    timestamp: DateTime<Utc>,
+    signals: &mut Vec<AntigravitySignal>,
+) {
+    let Some(status) = obj.get("status").and_then(Value::as_str) else {
+        return;
+    };
+    match status {
+        "added" => {
+            let top_model = optional_non_empty(obj, "model");
+            if let Some(id) = extract_conversation_id(obj) {
+                signals.push(AntigravitySignal::SwarmWorkerAdded {
+                    child_id: AgentId::new(id),
+                    name: optional_non_empty(obj, "name"),
+                    model: top_model.clone(),
+                    timestamp,
+                });
+            }
+            for list_key in ["workers", "members", "added", "agents"] {
+                if let Some(items) = obj.get(list_key).and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(id) = extract_conversation_id(item) {
+                            signals.push(AntigravitySignal::SwarmWorkerAdded {
+                                child_id: AgentId::new(id),
+                                name: optional_non_empty(item, "name"),
+                                model: optional_non_empty(item, "model")
+                                    .or_else(|| top_model.clone()),
+                                timestamp,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(ids) = obj.get("conversation_ids").and_then(Value::as_array) {
+                let names = obj.get("names").and_then(Value::as_array);
+                for (idx, val) in ids.iter().enumerate() {
+                    if let Some(id) = val.as_str().map(str::trim).filter(|s| is_valid_id(s)) {
+                        let item_name = names
+                            .and_then(|ns| ns.get(idx))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        signals.push(AntigravitySignal::SwarmWorkerAdded {
+                            child_id: AgentId::new(id.to_owned()),
+                            name: item_name,
+                            model: top_model.clone(),
+                            timestamp,
+                        });
+                    }
+                }
+            }
+        }
+        "killed" => {
+            let name = optional_non_empty(obj, "name");
+            let child_id = extract_conversation_id(obj).map(AgentId::new);
+            if name.is_some() || child_id.is_some() {
+                signals.push(AntigravitySignal::SwarmWorkerKilled { name, child_id });
+            }
+            if let Some(names) = obj.get("names").and_then(Value::as_array) {
+                for val in names {
+                    if let Some(n) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        signals.push(AntigravitySignal::SwarmWorkerKilled {
+                            name: Some(n.to_owned()),
+                            child_id: None,
+                        });
+                    }
+                }
+            }
+            if let Some(workers) = obj.get("workers").and_then(Value::as_array) {
+                for item in workers {
+                    if let Some(n) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        signals.push(AntigravitySignal::SwarmWorkerKilled {
+                            name: Some(n.to_owned()),
+                            child_id: None,
+                        });
+                    } else if item.is_object() {
+                        let item_name = optional_non_empty(item, "name");
+                        let item_id = extract_conversation_id(item).map(AgentId::new);
+                        if item_name.is_some() || item_id.is_some() {
+                            signals.push(AntigravitySignal::SwarmWorkerKilled {
+                                name: item_name,
+                                child_id: item_id,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        "switched" | "model_switched" | "updated" | "model" => {
+            if let (Some(name), Some(model)) = (
+                optional_non_empty(obj, "name"),
+                optional_non_empty(obj, "model"),
+            ) {
+                signals.push(AntigravitySignal::SwarmWorkerModelChanged { name, model });
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_killed_ids(args: &Value) -> Vec<AgentId> {
@@ -1002,5 +1245,177 @@ mod tests {
         );
         assert_eq!(extract_effort_from_model("gemini-2.5-flash"), None);
         assert_eq!(extract_effort_from_model("gemini-2.5-pro"), None);
+    }
+
+    #[test]
+    fn swarm_add_kill_model_switch_and_wait_emit_signals() {
+        let mut tr = AntigravityTranslator::new(ctx(false));
+        let add_call = json!({
+            "step_index": 6,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": ts(10),
+            "model": "gemini-4-neon-high",
+            "tool_calls": [
+                {"name": "swarm", "args": {"action": "\"title\"", "title": "\"Demo\""}},
+                {"name": "swarm", "args": {"action": "\"add\"", "name": "\"code-scout\"", "brief": "\"Read files\""}},
+                {"name": "swarm", "args": {"action": "\"add\"", "name": "\"worker\"", "n": "2", "brief": "\"Shard\""}}
+            ]
+        })
+        .to_string();
+        let out_call = tr.feed(&add_call);
+        assert!(
+            out_call
+                .signals
+                .contains(&AntigravitySignal::SwarmAddRequested {
+                    tool_use: ToolUseId::new("conv-1:step-6-call-1"),
+                    timestamp: t(10),
+                    name: Some("code-scout".into()),
+                    model: None,
+                    is_batch: false,
+                })
+        );
+        assert!(
+            out_call
+                .signals
+                .contains(&AntigravitySignal::SwarmAddRequested {
+                    tool_use: ToolUseId::new("conv-1:step-6-call-2"),
+                    timestamp: t(10),
+                    name: Some("worker".into()),
+                    model: None,
+                    is_batch: true,
+                })
+        );
+        assert!(out_call.events.iter().any(|e| matches!(
+            e,
+            Event::SubagentStart { kind: Some(k), description: Some(d), .. }
+            if k == "swarm" && d == "code-scout"
+        )));
+
+        // Single worker added response
+        let added_single = json!({
+            "step_index": 7,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": ts(11),
+            "content": "Created At: 2026-11-30T08:13:33-03:00\nCompleted At: 2026-11-30T08:13:39-03:00\n{\"status\":\"added\",\"name\":\"code-scout\",\"model\":\"gemini-4-neon-high\",\"conversation_id\":\"ab29a548-297f-46f3-98ab-29992b9197a8\"}"
+        })
+        .to_string();
+        let out_added = tr.feed(&added_single);
+        assert_eq!(
+            out_added.signals,
+            vec![AntigravitySignal::SwarmWorkerAdded {
+                child_id: AgentId::new("ab29a548-297f-46f3-98ab-29992b9197a8"),
+                name: Some("code-scout".into()),
+                model: Some("gemini-4-neon-high".into()),
+                timestamp: t(11),
+            }]
+        );
+
+        // Batch workers response (`workers` array)
+        let added_batch = json!({
+            "step_index": 8,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": ts(12),
+            "content": "Created At: 2026-11-30T08:13:33-03:00\n{\"status\":\"added\",\"model\":\"gemini-4-hydrogen-tiered-high\",\"workers\":[{\"name\":\"worker-1\",\"conversation_id\":\"w1\"},{\"name\":\"worker-2\",\"conversation_id\":\"w2\"}]}"
+        })
+        .to_string();
+        let out_batch = tr.feed(&added_batch);
+        assert_eq!(out_batch.signals.len(), 2);
+        assert!(
+            out_batch
+                .signals
+                .contains(&AntigravitySignal::SwarmWorkerAdded {
+                    child_id: AgentId::new("w1"),
+                    name: Some("worker-1".into()),
+                    model: Some("gemini-4-hydrogen-tiered-high".into()),
+                    timestamp: t(12),
+                })
+        );
+        assert!(
+            out_batch
+                .signals
+                .contains(&AntigravitySignal::SwarmWorkerAdded {
+                    child_id: AgentId::new("w2"),
+                    name: Some("worker-2".into()),
+                    model: Some("gemini-4-hydrogen-tiered-high".into()),
+                    timestamp: t(12),
+                })
+        );
+
+        // Kill response (and ERROR kill is ignored)
+        let killed = json!({
+            "step_index": 9,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": ts(13),
+            "content": "Created At: 2026-11-30T08:17:44-03:00\n{\"status\":\"killed\",\"name\":\"code-scout\"}"
+        })
+        .to_string();
+        assert_eq!(
+            tr.feed(&killed).signals,
+            vec![AntigravitySignal::SwarmWorkerKilled {
+                name: Some("code-scout".into()),
+                child_id: None,
+            }]
+        );
+
+        let killed_err = json!({
+            "step_index": 10,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "ERROR",
+            "created_at": ts(14),
+            "content": "{\"status\":\"killed\",\"name\":\"worker-1\"}",
+            "error": "not allowed"
+        })
+        .to_string();
+        assert!(tr.feed(&killed_err).signals.is_empty());
+
+        // swarm_wait emits TurnEnd and SwarmWaiting
+        let wait_call = json!({
+            "step_index": 11,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": ts(15),
+            "tool_calls": [{"name": "swarm_wait", "args": {"since": "4"}}]
+        })
+        .to_string();
+        let out_wait = tr.feed(&wait_call);
+        assert!(matches!(
+            out_wait.events.last(),
+            Some(Event::TurnEnd { .. })
+        ));
+        assert_eq!(
+            out_wait.signals.last(),
+            Some(&AntigravitySignal::SwarmWaiting)
+        );
+    }
+
+    #[test]
+    fn board_system_message_in_main_transcript_is_recognized_and_unwrapped() {
+        let mut tr = AntigravityTranslator::new(ctx(false));
+        let line = json!({
+            "step_index": 15,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": ts(20),
+            "content": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[board] the latest message is #4 (you have read up to #3). Read anything you have missed.\n</SYSTEM_MESSAGE>"
+        })
+        .to_string();
+        let out = tr.feed(&line);
+        assert_eq!(tr.unrecognized, 0);
+        assert_eq!(tr.malformed, 0);
+        assert!(out.events.iter().any(|e| matches!(
+            e,
+            Event::ToolResult { summary, .. } if summary.starts_with("[board] the latest message is #4")
+        )));
     }
 }

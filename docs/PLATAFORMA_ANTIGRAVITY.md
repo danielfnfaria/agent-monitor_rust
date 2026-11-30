@@ -200,6 +200,28 @@ The child's **actual** `model` comes from the child's own `PLANNER_RESPONSE.mode
 only if non-`"inherit"` and the child has not yet emitted a turn (never inventing a model name
 when `"inherit"` or absent).
 
+## Swarm workers (`/swarm`)
+
+Antigravity's native `/swarm` feature spawns workers as sibling conversations under
+`brain/<conversation_id>/.system_generated/logs/transcript.jsonl`, linked via the `swarm` tool
+rather than `invoke_subagent`:
+
+1. **Spawning (`swarm` `action: "add"`):**
+   - `PLANNER_RESPONSE.tool_calls` contains `{"name": "swarm", "args": {"action": "\"add\"", "name": "\"code-scout\"", "brief": "\"...\"", ...}}` (with optional `"model"`, `"workspace"`, `"n"`, `"tasks"`).
+   - The `MODEL / GENERIC / DONE` tool result contains a JSON payload (after `Created At:` / `Completed At:` headers):
+     ```json
+     {"status":"added","name":"code-scout","model":"gemini-4-neon-high","model_display_name":"Gemini 4 Neon (High)","conversation_id":"ab29a548-297f-46f3-98ab-29992b9197a8","open_board":"...","note":"..."}
+     ```
+   - Workers may themselves add helpers via `swarm` `action: "add"` or spawn subagents via `invoke_subagent`, producing arbitrary nesting depth.
+2. **Sleeping on the board (`swarm_wait`):**
+   - Swarm workers end their active turn by calling `swarm_wait` (`PLANNER_RESPONSE` with `tool_calls` containing `swarm_wait`, followed by `GENERIC` `"Waiting for a message that calls on you by name, or on @all posted after #N."`).
+   - While parked in `swarm_wait` (including a stall monitor running a daemon cron via `schedule` with `IsDaemon: true`), the worker transitions to **Completed** (`done`). When a new `SYSTEM_MESSAGE` wakes it (board mention or cron tick), its turn reopens and it returns to **Running** (`active`).
+3. **Permanent termination (`swarm` `action: "kill"`):**
+   - The `GENERIC` tool result emits `{"status":"killed","name":"code-scout"}`.
+   - Killed workers transition unconditionally to **Interrupted** (`stopped`), even if they were parked in `swarm_wait`. Killing a swarm worker does not kill swarm helpers it previously added.
+4. **Board system notifications:**
+   - The coordinator and workers receive `SYSTEM / SYSTEM_MESSAGE` lines wrapped in prose plus `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>`, including `[board] the latest message is #N (you have read up to #M)...` (which omit `sender=`). These are recognized as system notifications and unwrapped to the inner `<SYSTEM_MESSAGE>` block.
+
 ## Observed model identifiers
 
 Measured in real `agy` 1.5.20 transcripts:
