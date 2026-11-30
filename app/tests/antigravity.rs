@@ -576,13 +576,13 @@ gemini_flash = "green"
         claude_frame.total_text()
     );
     assert_eq!(claude_frame.bands[0].background, Color::Magenta);
-    assert_eq!(claude_frame.bands[0].foreground, Color::White);
+    assert_eq!(claude_frame.bands[0].foreground, Color::Black);
 
     let agy_default_snap =
         Snapshot::from_observer(&observer, Theme::default(), View::default(), now(), None);
     let agy_default_frame = layout(&agy_default_snap, 120, 30);
     assert_eq!(agy_default_frame.bands[0].background, Color::Blue);
-    assert_eq!(agy_default_frame.bands[0].foreground, Color::White);
+    assert_eq!(agy_default_frame.bands[0].foreground, Color::Black);
     // Bottom status bar keeps the neutral bar_background (Black).
     assert_eq!(agy_default_frame.bands[1].background, Color::Black);
 }

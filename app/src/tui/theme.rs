@@ -102,10 +102,10 @@ pub struct Theme {
 impl Theme {
     /// Background and foreground colors of the top title bar for `platform`.
     /// When the platform is known, uses its distinct named ANSI strip with high-contrast
-    /// white text (unless the user customized `bar_text`).
+    /// black text (unless the user customized `bar_text`).
     pub fn title_bar_colors(&self, platform: Option<SessionPlatform>) -> (Color, Color) {
         let fg_for_colored = if self.bar_text == Self::default().bar_text {
-            Color::White
+            Color::Black
         } else {
             self.bar_text
         };
