@@ -17,13 +17,22 @@ To install it for daily use (lands in `~/.cargo/bin/agent-monitor`, and `--force
 ```sh
 cargo install --path app --locked
 agent-monitor                            # from any project directory
+agent-monitor --auto                     # auto-detect active source/session and attach immediately
 ```
 
 ```
-usage: agent-monitor [--source auto|claude|antigravity] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]
-       agent-monitor --headless [--source auto|claude|antigravity] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]
+usage: agent-monitor [--auto] [--source auto|claude|antigravity] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]
+       agent-monitor --headless [--auto] [--source auto|claude|antigravity] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]
        agent-monitor --help | --version
 ```
+
+`--auto` detects the active source (**Claude Code** or **Antigravity CLI**) and best matching
+session for the current directory (or `--project`) and attaches immediately. It resolves symlinks,
+walks up to the nearest matching ancestor within the repository (stopping at `.git` and strictly
+below `$HOME`), and prioritizes actively running sessions (open turn or running sub-agents) over
+more recently modified idle sessions. `--auto` works with `--source`, `--project`, `--root`,
+`--headless`, and `--stats`, and cannot be combined with explicit targets (`--file`, `--session`,
+or a positional `TARGET`).
 
 `--source auto` (the default) compares the most recent Claude Code and Antigravity CLI sessions
 for the target project and watches whichever was updated most recently. Pass `--source claude`

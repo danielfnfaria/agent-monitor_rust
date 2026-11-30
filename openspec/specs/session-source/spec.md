@@ -19,6 +19,15 @@ Ao resolver pelo diretório de trabalho ou por um diretório de projeto:
 
 Ao resolver por arquivo explícito (`--file`), o sistema SHALL identificar o formato do transcript (Claude Code ou Antigravity CLI) sem exigir `--source`.
 
+O sistema SHALL aceitar a opção `--auto` para detectar automaticamente a fonte ativa (**Claude Code** ou **Antigravity CLI**) e a melhor sessão correspondente ao diretório de trabalho corrente (ou ao diretório informado por `--project`) e conectar-se imediatamente a ela, sem exigir seleção manual.
+
+No modo `--auto`:
+- o sistema SHALL normalizar e canonicalizar o diretório alvo (resolvendo links simbólicos e barras finais) para encontrar sessões registradas pelo caminho literal ou canônico;
+- caso o diretório alvo não tenha sessão direta, o sistema SHALL percorrer diretórios ancestrais até o ancestral mais próximo que possua sessões, parando na raiz do repositório Git (`.git`, inclusive) quando dentro de um repositório e mantendo a busca estritamente abaixo de `$HOME` (sem subir para `$HOME` a partir de um subdiretório);
+- o sistema SHALL priorizar sessões ativamente em execução — com turno aberto no transcript principal ou com sub-agente em execução, dentro do intervalo de obsolescência — sobre sessões ociosas modificadas mais recentemente; na ausência de sessão ativa, SHALL recorrer à sessão modificada mais recentemente entre as candidatas encontradas;
+- `--auto` SHALL ser combinável com `--source auto|claude|antigravity`, `--project DIR`, `--root DIR`, `--headless` (e suas opções) e `--stats`;
+- o sistema SHALL NOT aceitar `--auto` combinado com um alvo explícito (`--file`, `--session` ou argumento posicional `TARGET`): nessa combinação, SHALL informar erro de uso com o resumo de uso e encerrar com código de saída `2`.
+
 #### Scenario: Resolve pelo diretório corrente
 
 - **WHEN** o usuário inicia o observador sem argumentos, dentro de um diretório que tem sessões gravadas
@@ -53,6 +62,36 @@ Ao resolver por arquivo explícito (`--file`), o sistema SHALL identificar o for
 
 - **WHEN** o usuário informa um arquivo, identificador ou diretório que não existe
 - **THEN** o observador relata o alvo inválido e encerra com código de saída diferente de zero, sem cair para outra sessão
+
+#### Scenario: Modo --auto detecta fonte e sessão no diretório corrente e conecta imediatamente
+
+- **WHEN** o usuário inicia o observador com `--auto` em um diretório que possui sessão do Claude Code ou do Antigravity CLI
+- **THEN** o observador detecta automaticamente a fonte ativa e a melhor sessão correspondente e conecta-se imediatamente a ela, sem exigir seleção manual
+
+#### Scenario: Modo --auto prioriza sessão em execução sobre sessão ociosa mais recente
+
+- **WHEN** o usuário inicia o observador com `--auto` em um diretório que tem uma sessão ociosa modificada recentemente e outra sessão com turno aberto ou sub-agente em execução dentro do intervalo de obsolescência
+- **THEN** o observador escolhe e acompanha a sessão ativamente em execução, mesmo que o transcript principal da sessão ociosa tenha data de modificação mais recente
+
+#### Scenario: Modo --auto resolve links simbólicos e subdiretórios até a raiz do repositório
+
+- **WHEN** o usuário inicia o observador com `--auto` a partir de um subdiretório ou caminho com link simbólico dentro de um repositório Git (`.git`) cuja sessão está registrada no diretório raiz do repositório
+- **THEN** o observador canonicaliza o caminho, sobe na hierarquia até o ancestral correspondente dentro da raiz do repositório e estritamente abaixo de `$HOME`, e acompanha a sessão desse projeto
+
+#### Scenario: Modo --auto não sobe até $HOME a partir de um subdiretório sem sessão
+
+- **WHEN** o usuário inicia o observador com `--auto` em um subdiretório abaixo de `$HOME` sem sessão própria nem em ancestrais abaixo de `$HOME`, mesmo que `$HOME` possua sessões registradas
+- **THEN** o observador não herda a sessão de `$HOME` e encerra com erro informando que nenhuma sessão foi encontrada
+
+#### Scenario: Modo --auto rejeita combinação com alvo explícito
+
+- **WHEN** o usuário inicia o observador combinando `--auto` com `--file`, `--session` ou um argumento posicional `TARGET`
+- **THEN** o observador recusa a combinação com mensagem de erro de uso acompanhada do resumo de uso e encerra com código de saída `2`
+
+#### Scenario: Modo --auto combinado com filtros e modos de execução
+
+- **WHEN** o usuário inicia o observador combinando `--auto` com `--source`, `--project`, `--root`, `--headless` ou `--stats`
+- **THEN** o observador aceita a combinação, aplica a descoberta automática respeitando a fonte, o diretório e a raiz informados, e executa no modo solicitado
 
 ### Requirement: Leitura incremental ao vivo
 

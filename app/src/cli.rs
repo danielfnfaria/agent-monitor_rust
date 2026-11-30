@@ -11,7 +11,7 @@ use std::time::Duration;
 pub const NAME: &str = "agent-monitor";
 
 /// Usage summary: goes to `stderr` along with the argument error (code 2).
-pub const USAGE: &str = "usage: agent-monitor [--source auto|claude|antigravity] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]\n       agent-monitor --headless [--source auto|claude|antigravity] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]\n       agent-monitor --help | --version";
+pub const USAGE: &str = "usage: agent-monitor [--auto] [--source auto|claude|antigravity] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]\n       agent-monitor --headless [--auto] [--source auto|claude|antigravity] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]\n       agent-monitor --help | --version";
 
 /// What the user asked for.
 #[derive(Debug, Clone)]
@@ -32,6 +32,8 @@ pub struct Target {
     pub root: Option<PathBuf>,
     /// Which session source(s) to search (`--source`).
     pub source: SourceChoice,
+    /// Auto-detect active source and best matching session for the current directory (`--auto`).
+    pub auto: bool,
 }
 
 pub fn help_text() -> String {
@@ -45,6 +47,8 @@ pub fn help_text() -> String {
          Without a target, observes the most recent session of the current directory.\n\
          \n\
          Target options:\n\
+         \x20 --auto          automatically detect the active source and best matching session for\n\
+         \x20                 the current directory (or --project) and attach immediately\n\
          \x20 --source KIND   session source: auto (default), claude, or antigravity\n\
          \x20 --file PATH     .jsonl transcript to observe\n\
          \x20 --session ID    session identifier\n\
@@ -114,6 +118,8 @@ pub fn parse(
     };
     let mut root = None;
     let mut source = SourceChoice::Auto;
+    let mut auto = false;
+    let mut explicit_target: Option<&'static str> = None;
     let mut headless_mode = false;
     let mut statistics = false;
     let mut config = headless::Config::defaults(Duration::from_secs(10));
@@ -127,9 +133,16 @@ pub fn parse(
         match flag.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "--version" => return Ok(Command::Version),
+            "--auto" => auto = true,
             "--source" => source = parse_source(&value()?)?,
-            "--file" => request.file = Some(PathBuf::from(value()?)),
-            "--session" => request.session = Some(value()?),
+            "--file" => {
+                request.file = Some(PathBuf::from(value()?));
+                explicit_target.get_or_insert("--file");
+            }
+            "--session" => {
+                request.session = Some(value()?);
+                explicit_target.get_or_insert("--session");
+            }
             "--project" => request.project = Some(PathBuf::from(value()?)),
             "--root" => root = Some(PathBuf::from(value()?)),
             "--headless" => headless_mode = true,
@@ -156,14 +169,21 @@ pub fn parse(
                 } else {
                     request.session = Some(target.to_owned());
                 }
+                explicit_target.get_or_insert("a positional TARGET");
             }
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
         }
+    }
+    if let (true, Some(conflict)) = (auto, explicit_target) {
+        return Err(format!(
+            "--auto cannot be combined with {conflict}\n{USAGE}"
+        ));
     }
     let target = Target {
         request,
         root,
         source,
+        auto,
     };
     if headless_mode {
         if statistics {
@@ -266,6 +286,7 @@ mod tests {
     fn the_help_documents_the_real_options_and_the_configuration() {
         let help = help_text();
         for expected in [
+            "--auto",
             "--headless",
             "--duration",
             "--interval",
@@ -297,6 +318,7 @@ mod tests {
             panic!("expected panel");
         };
         assert_eq!(t.source, SourceChoice::Auto);
+        assert!(!t.auto);
         let Ok(Command::Panel(t, _)) = parse_args(&["--source", "claude"]) else {
             panic!("expected panel");
         };
@@ -307,5 +329,88 @@ mod tests {
         assert_eq!(t.source, SourceChoice::Antigravity);
         let err = parse_args(&["--source", "other"]).unwrap_err();
         assert!(err.contains("invalid source: other"), "{err}");
+    }
+
+    #[test]
+    fn auto_flag_alone_opens_panel_with_auto_enabled() {
+        let Ok(Command::Panel(t, stats)) = parse_args(&["--auto"]) else {
+            panic!("expected panel");
+        };
+        assert!(t.auto);
+        assert!(!stats);
+        assert_eq!(t.source, SourceChoice::Auto);
+        assert_eq!(t.request.current_dir, PathBuf::from("/does/not/exist"));
+        assert!(t.request.file.is_none());
+        assert!(t.request.session.is_none());
+        assert!(t.request.project.is_none());
+        assert!(t.root.is_none());
+    }
+
+    #[test]
+    fn auto_flag_combines_with_source_project_root_stats_and_headless() {
+        let Ok(Command::Panel(t, stats)) = parse_args(&[
+            "--auto",
+            "--source",
+            "claude",
+            "--project",
+            "/tmp/my-repo",
+            "--root",
+            "/tmp/root",
+            "--stats",
+        ]) else {
+            panic!("expected panel");
+        };
+        assert!(t.auto);
+        assert!(stats);
+        assert_eq!(t.source, SourceChoice::Claude);
+        assert_eq!(t.request.project, Some(PathBuf::from("/tmp/my-repo")));
+        assert_eq!(t.root, Some(PathBuf::from("/tmp/root")));
+
+        let Ok(Command::Headless(t, cfg)) = parse_args(&[
+            "--auto",
+            "--source",
+            "antigravity",
+            "--project",
+            "/tmp/my-repo",
+            "--root",
+            "/tmp/root",
+            "--headless",
+            "--duration",
+            "1.5",
+            "--interval",
+            "250",
+            "--no-recompute",
+            "--quiet",
+        ]) else {
+            panic!("expected headless");
+        };
+        assert!(t.auto);
+        assert_eq!(t.source, SourceChoice::Antigravity);
+        assert_eq!(t.request.project, Some(PathBuf::from("/tmp/my-repo")));
+        assert_eq!(t.root, Some(PathBuf::from("/tmp/root")));
+        assert_eq!(cfg.duration, Duration::from_millis(1500));
+        assert_eq!(cfg.interval, Duration::from_millis(250));
+        assert!(!cfg.recalculate);
+        assert!(!cfg.per_round);
+    }
+
+    #[test]
+    fn auto_flag_rejects_explicit_targets() {
+        for (args, expected_fragment) in [
+            (&["--auto", "--file", "/tmp/a.jsonl"][..], "--file"),
+            (&["--file", "/tmp/a.jsonl", "--auto"][..], "--file"),
+            (&["--auto", "--session", "abc-123"][..], "--session"),
+            (&["--session", "abc-123", "--auto"][..], "--session"),
+            (&["--auto", "abc-123"][..], "positional TARGET"),
+            (&["abc-123", "--auto"][..], "positional TARGET"),
+        ] {
+            let err = parse_args(args).unwrap_err();
+            assert!(
+                err.contains("--auto cannot be combined with")
+                    && err.contains(expected_fragment)
+                    && err.contains("usage: agent-monitor"),
+                "args={args:?} err={err}"
+            );
+        }
     }
 }
