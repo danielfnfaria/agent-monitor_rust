@@ -124,7 +124,7 @@ fn regions_in_order_with_root_agents_and_status_without_scrolling() {
     check_geometry(&q);
 
     let graph = q.text(Region::Graph);
-    assert!(graph.contains("session "), "root in the graph: {graph}");
+    assert!(graph.contains("claude ♛"), "root in the graph: {graph}");
     assert_eq!(
         q.graph.nodes.len(),
         5,

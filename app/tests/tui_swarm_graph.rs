@@ -274,7 +274,7 @@ fn swarm_visuals_activate_only_for_antigravity_with_swarm_kind() {
     assert!(swarm_frame.text(Region::Graph).contains('♛'));
     assert!(!swarm_frame.graph.pixel_cells.is_empty());
 
-    // Claude Code session WITHOUT any agents stays 100% standard single `main session` view.
+    // Claude Code session WITHOUT any agents renders `main session` + uncrowned Claude octopus.
     let claude_empty = build_snapshot(
         Some(SessionPlatform::ClaudeCode),
         true,
@@ -291,10 +291,17 @@ fn swarm_visuals_activate_only_for_antigravity_with_swarm_kind() {
             .contains("main session")
     );
     assert!(!claude_empty_frame.text(Region::Graph).contains('♛'));
-    assert!(claude_empty_frame.graph.pixel_cells.is_empty());
-    assert!(claude_empty_frame.graph.sprite_placements.is_empty());
+    assert_eq!(claude_empty_frame.graph.sprite_placements.len(), 1);
+    assert_eq!(
+        claude_empty_frame.graph.sprite_placements[0].sprite.palette,
+        PaletteKey::ClaudeLead
+    );
+    assert_eq!(
+        claude_empty_frame.graph.sprite_placements[0].sprite.variant,
+        SpriteVariant::OctopusAgentWorking0
+    );
 
-    // Claude Code session WITH agents activates Octopus dual view (NOT Bee Swarm).
+    // Claude Code session WITH agents activates Octopus unified tree (NOT Bee Swarm).
     let claude_snap = build_snapshot(
         Some(SessionPlatform::ClaudeCode),
         true,
@@ -313,13 +320,18 @@ fn swarm_visuals_activate_only_for_antigravity_with_swarm_kind() {
     assert_eq!(active_mascot(&claude_snap), Some(MascotKind::Octopus));
     let claude_frame = layout(&claude_snap, 140, 40);
     let claude_graph = claude_frame.text(Region::Graph);
-    assert!(claude_graph.contains("main session"), "{claude_graph}");
+    assert!(!claude_graph.contains("main session"), "{claude_graph}");
     assert!(claude_graph.contains("claude ♛"), "{claude_graph}");
     assert!(!claude_graph.contains("coordinator"), "{claude_graph}");
+    assert_eq!(
+        claude_frame.graph.root.expect("claude root").x,
+        claude_frame.block(Region::Graph).expect("graph").area.x
+    );
     assert!(!claude_frame.graph.pixel_cells.is_empty());
     assert!(!claude_frame.graph.sprite_placements.is_empty());
 
-    // Regular Antigravity session without any kind == "swarm" node must NOT activate Swarm visuals.
+    // Regular Antigravity session without any kind == "swarm" node must NOT activate Swarm visuals
+    // (it renders `main session` + Gemini sparkle ✦ without crown or bees).
     let regular_ag = build_snapshot(
         Some(SessionPlatform::Antigravity),
         true,
@@ -338,7 +350,15 @@ fn swarm_visuals_activate_only_for_antigravity_with_swarm_kind() {
     let ag_frame = layout(&regular_ag, 140, 40);
     assert!(ag_frame.text(Region::Graph).contains("main session"));
     assert!(!ag_frame.text(Region::Graph).contains('♛'));
-    assert!(ag_frame.graph.pixel_cells.is_empty());
+    assert_eq!(ag_frame.graph.sprite_placements.len(), 1);
+    assert_eq!(
+        ag_frame.graph.sprite_placements[0].sprite.palette,
+        PaletteKey::Gemini
+    );
+    assert_eq!(
+        ag_frame.graph.sprite_placements[0].sprite.variant,
+        SpriteVariant::GeminiLogoWorking0
+    );
 
     // Unknown platform with kind == "swarm" must NOT activate Swarm visuals.
     let unknown_plat = build_snapshot(
@@ -843,24 +863,16 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
     let buf = drawn_buffer(&frame);
     let graph_block = frame.block(Region::Graph).expect("graph");
     let graph_text = frame.text(Region::Graph);
-    assert!(graph_text.contains("main session"), "{graph_text}");
+    assert!(!graph_text.contains("main session"), "{graph_text}");
     assert!(!graph_text.contains("code-scout"), "{graph_text}");
     assert!(!graph_text.contains("× stopped"), "{graph_text}");
 
-    // Queen Bee (`coordinator ♛`) rendered at Right root with gold border, crown color, and pixel art,
-    // separated from the Left `main session` card by a straight vertical divider `│`.
+    // Queen Bee (`coordinator ♛`) rendered directly at column 0 of the graph pane with gold border,
+    // crown color, and pixel art, reclaiming full horizontal width.
     let root_area = frame.graph.root.expect("coordinator root");
-    assert!(
-        root_area.x > graph_block.area.x + 20,
-        "coordinator root must sit in right pane after session card + divider: {root_area:?}"
-    );
-    let div_x = graph_block.area.x + 25; // natural_left_width(24) + 1 padding cell
-    for r in 0..graph_block.area.height {
-        assert_eq!(buf[(div_x, graph_block.area.y + r)].symbol(), "│");
-    }
     assert_eq!(
-        buf[(graph_block.area.x, root_area.y)].fg,
-        Theme::default().color(Role::Session)
+        root_area.x, graph_block.area.x,
+        "coordinator root must start at column 0 of graph pane: {root_area:?}"
     );
 
     let root_joined = root_text(&frame).join("\n");
@@ -968,7 +980,7 @@ fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
 }
 
 #[test]
-fn dual_view_renders_compact_session_card_left_and_swarm_right_when_no_regular_subagents() {
+fn unified_swarm_renders_coordinator_at_column_zero_without_duplicate_session_card() {
     let snap = sample_swarm_snapshot();
     let frame = layout(&snap, 120, 45);
     assert_frame_geometry(&frame);
@@ -976,52 +988,25 @@ fn dual_view_renders_compact_session_card_left_and_swarm_right_when_no_regular_s
     let graph_block = frame.block(Region::Graph).expect("graph");
     let buf = drawn_buffer(&frame);
     let coord_root = frame.graph.root.expect("coordinator root");
+    let graph_text = frame.text(Region::Graph);
 
-    // Find the vertical divider column between Left and Right panes.
-    let div_col = (graph_block.area.x..coord_root.x)
-        .find(|&x| {
-            (0..graph_block.area.height).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│")
-        })
-        .expect("straight vertical divider between Left and Right panes");
+    assert!(!graph_text.contains("main session"), "{graph_text}");
+    assert_eq!(coord_root.x, graph_block.area.x);
+    assert_eq!(buf[(coord_root.x, coord_root.y)].fg, QUEEN_PALETTE.accent);
 
-    // Left pane is compact (<= 28 cols + 1 padding), uses Session magenta border,
-    // aligns vertically with `coordinator ♛`, and omits `(no agents running)`.
-    let left_pane_width = div_col - graph_block.area.x - 1;
-    assert!(
-        (22..=28).contains(&left_pane_width),
-        "compact left pane width should be 22..=28, got {left_pane_width}"
-    );
-    assert_eq!(
-        buf[(graph_block.area.x, coord_root.y)].fg,
-        Theme::default().color(Role::Session)
-    );
-    assert_eq!(
-        buf[(div_col, coord_root.y)].fg,
-        Theme::default().color(Role::Dim)
-    );
+    let root_joined = root_text(&frame).join("\n");
+    assert!(root_joined.contains("coordinator ♛"), "{root_joined}");
+    assert!(root_joined.contains("gem-4-neon"), "{root_joined}");
+    assert!(root_joined.contains("▮▮▮▯▯ high"), "{root_joined}");
 
-    let coord_rel_y = (coord_root.y - graph_block.area.y) as usize;
-    let left_text: String = (coord_rel_y..coord_rel_y + coord_root.height as usize)
-        .map(|r| slice_cells(&graph_block.lines[r], 0, left_pane_width as usize))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(left_text.contains("main session"), "{left_text}");
-    assert!(left_text.contains("gem-4-neon"), "{left_text}");
-    assert!(left_text.contains("▮▮▮▯▯ high"), "{left_text}");
-    assert!(!left_text.contains("no agents running"), "{left_text}");
-
-    // Right pane starts after divider + 1 padding cell, giving coordinator + workers full room.
-    assert_eq!(coord_root.x, div_col + 2);
     for node in &frame.graph.nodes {
         assert!(node.area.x > coord_root.x + coord_root.width);
     }
-    for p in &frame.graph.pixel_cells {
-        assert!(p.x > div_col);
-    }
+    assert!(!frame.graph.pixel_cells.is_empty());
 }
 
 #[test]
-fn dual_view_renders_regular_non_swarm_subagents_on_left_and_swarm_on_right() {
+fn unified_swarm_renders_regular_non_swarm_subagents_and_swarm_workers_under_coordinator() {
     let snap = build_snapshot(
         Some(SessionPlatform::Antigravity),
         true,
@@ -1062,19 +1047,10 @@ fn dual_view_renders_regular_non_swarm_subagents_on_left_and_swarm_on_right() {
     let graph_block = frame.block(Region::Graph).expect("graph");
     let buf = drawn_buffer(&frame);
     let coord_root = frame.graph.root.expect("coordinator root");
+    let graph_text = frame.text(Region::Graph);
 
-    let div_col = (graph_block.area.x..coord_root.x)
-        .find(|&x| {
-            (0..graph_block.area.height).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│")
-        })
-        .expect("vertical divider between Left and Right panes");
-
-    // Proportional allocation (~40% left of inner width 176).
-    let left_pane_width = div_col - graph_block.area.x - 1;
-    assert!(
-        left_pane_width >= 60,
-        "proportional left pane should expand for regular subagent tree, got {left_pane_width}"
-    );
+    assert!(!graph_text.contains("main session"), "{graph_text}");
+    assert_eq!(coord_root.x, graph_block.area.x);
 
     let by_id = |id: &str| {
         frame
@@ -1088,15 +1064,15 @@ fn dual_view_renders_regular_non_swarm_subagents_on_left_and_swarm_on_right() {
     let reg2 = by_id("reg-2");
     let sw1 = by_id("sw-1");
 
-    // Regular non-swarm subagents stay strictly left of the divider; swarm worker stays right.
-    assert!(reg1.area.x + reg1.area.width <= div_col);
-    assert!(reg2.area.x + reg2.area.width <= div_col);
+    // Both regular non-swarm subagents and swarm workers sit in the unified tree under `coordinator ♛`.
+    assert!(reg1.area.x > coord_root.x + coord_root.width);
+    assert!(reg2.area.x > reg1.area.x + reg1.area.width);
     assert_eq!(reg1.column, 1);
     assert_eq!(reg2.column, 2);
-    assert!(sw1.area.x > coord_root.x);
+    assert!(sw1.area.x > coord_root.x + coord_root.width);
     assert_eq!(sw1.column, 1);
 
-    // Arrows point cleanly at every node in both panes.
+    // Arrows point cleanly at every node in the unified tree.
     for node in [reg1, reg2, sw1] {
         let (ax, ay) = node.arrow;
         assert_eq!(ax, node.area.x - 1);
@@ -1245,7 +1221,7 @@ fn all_killed_swarm_workers_shows_coordinator_with_no_active_workers_note() {
     assert!(frame.graph.nodes.is_empty());
 
     let graph = frame.text(Region::Graph);
-    assert!(graph.contains("main session"), "{graph}");
+    assert!(!graph.contains("main session"), "{graph}");
     assert!(graph.contains("coordinator ♛"), "{graph}");
     assert!(graph.contains("(no active workers)"), "{graph}");
     assert!(!graph.contains("killed-1"), "{graph}");
@@ -1258,7 +1234,7 @@ fn all_killed_swarm_workers_shows_coordinator_with_no_active_workers_note() {
 }
 
 #[test]
-fn dual_view_degrades_gracefully_at_narrow_and_boundary_widths() {
+fn unified_swarm_degrades_gracefully_at_narrow_and_boundary_widths() {
     let with_regular_snap = build_snapshot(
         Some(SessionPlatform::Antigravity),
         true,
@@ -1284,7 +1260,7 @@ fn dual_view_degrades_gracefully_at_narrow_and_boundary_widths() {
         Vec::new(),
     );
 
-    // Below 56 inner cols (e.g. outer width 59 -> inner 55, and down to 1x1), fall back cleanly to single-pane Swarm view.
+    // Narrow through wide widths all render cleanly as a single unified tree (no `main session` / ` │ `).
     for width in [1u16, 4, 8, 12, 16, 20, 28, 40, 55, 59] {
         for height in [1u16, 4, 8, 12, 24] {
             let f = layout(&with_regular_snap, width, height);
@@ -1292,44 +1268,42 @@ fn dual_view_degrades_gracefully_at_narrow_and_boundary_widths() {
             let _ = drawn_buffer(&f);
             if width >= 14 && height >= 10 {
                 let g = f.text(Region::Graph);
-                assert!(
-                    !g.contains("main session"),
-                    "{width}x{height}: expected single-pane fallback below 56 inner cols:\n{g}"
-                );
+                assert!(!g.contains("main session"), "{width}x{height}:\n{g}");
             }
         }
     }
 
-    // At 60x24 (inner width 56 >= DUAL_VIEW_MIN_COLS), side-by-side dual view engages cleanly.
+    // At 60x24, unified tree renders `coordinator ♛` + both regular and swarm nodes.
     let boundary = layout(&with_regular_snap, 60, 24);
     assert_frame_geometry(&boundary);
     let _ = drawn_buffer(&boundary);
     let g = boundary.text(Region::Graph);
-    assert!(g.contains("│"), "{g}");
+    assert!(!g.contains("main session"), "{g}");
     assert!(g.contains("♛"), "{g}");
     assert!(g.contains("bee-1"), "{g}");
-    assert!(boundary.graph.nodes.len() == 2);
+    assert!(g.contains("scan"), "{g}");
+    assert_eq!(boundary.graph.nodes.len(), 2);
 
-    // At 90x24, both panes render Stage::Full nodes side by side.
+    // At 90x24, unified tree renders Stage::Full nodes.
     let mid = layout(&with_regular_snap, 90, 24);
     assert_frame_geometry(&mid);
     let mg = mid.text(Region::Graph);
+    assert!(!mg.contains("main session"), "{mg}");
     assert!(mg.contains("scan"), "{mg}");
-    assert!(mg.contains("│"), "{mg}");
-    assert!(mg.contains("coord ♛"), "{mg}");
+    assert!(mg.contains("coord"), "{mg}");
+    assert!(mg.contains("♛"), "{mg}");
     assert!(mg.contains("bee-1"), "{mg}");
 
-    // At 150x24, both full titles ("main session" and "coordinator ♛") fit side by side.
+    // At 150x24, full `coordinator ♛` title fits at column 0.
     let wide = layout(&with_regular_snap, 150, 24);
     assert_frame_geometry(&wide);
     let wg = wide.text(Region::Graph);
-    assert!(wg.contains("main session"), "{wg}");
-    assert!(wg.contains("│"), "{wg}");
+    assert!(!wg.contains("main session"), "{wg}");
     assert!(wg.contains("coordinator ♛"), "{wg}");
 }
 
 #[test]
-fn single_worker_aligns_main_session_coordinator_divider_and_worker_to_4_rows() {
+fn single_worker_aligns_coordinator_and_worker_to_4_rows() {
     let snap = build_snapshot(
         Some(SessionPlatform::Antigravity),
         false,
@@ -1353,8 +1327,10 @@ fn single_worker_aligns_main_session_coordinator_divider_and_worker_to_4_rows() 
     let monitor = &frame.graph.nodes[0];
     let buf = drawn_buffer(&frame);
 
-    // Exact 4-row alignment across main session, coordinator ♛, and single worker (`monitor`).
+    // Exact 4-row alignment across coordinator ♛ (at column 0) and single worker (`monitor`).
+    assert!(!frame.text(Region::Graph).contains("main session"));
     assert_eq!(graph_block.area.height, 4);
+    assert_eq!(coord_root.x, graph_block.area.x);
     assert_eq!(coord_root.y, graph_block.area.y);
     assert_eq!(coord_root.height, 4);
     assert_eq!(monitor.area.y, graph_block.area.y);
@@ -1403,27 +1379,6 @@ fn single_worker_aligns_main_session_coordinator_divider_and_worker_to_4_rows() 
     let trimmed_body = mon_lines[1].trim_end_matches(['│', '┆']);
     let trailing_spaces = trimmed_body.len() - trimmed_body.trim_end_matches(' ').len();
     assert_eq!(trailing_spaces, 1, "{mon_joined}");
-
-    // Vertical divider `│` matches the exact 4-row active content height, even if the graph pane is taller.
-    let div_col = (graph_block.area.x..coord_root.x)
-        .find(|&x| (0..4).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│"))
-        .expect("vertical divider");
-    let tall_snap = snap.with_graph_height(Some(10));
-    let tall_frame = layout(&tall_snap, 140, 30);
-    assert_frame_geometry(&tall_frame);
-    let tall_block = tall_frame.block(Region::Graph).expect("tall graph");
-    let tall_buf = drawn_buffer(&tall_frame);
-    assert_eq!(tall_block.area.height, 10);
-    for r in 0..4 {
-        assert_eq!(tall_buf[(div_col, tall_block.area.y + r)].symbol(), "│");
-    }
-    for r in 4..10 {
-        assert_eq!(
-            tall_buf[(div_col, tall_block.area.y + r)].symbol(),
-            " ",
-            "divider must not overhang below active content at row {r}"
-        );
-    }
 }
 
 #[test]
@@ -1466,7 +1421,15 @@ fn advisor_keeps_main_session_and_coordinator_at_identical_5_row_height() {
 
 #[test]
 fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression() {
-    // 1. Sessions without an active mascot emit zero sprite placements.
+    // 1. Unknown-platform sessions emit zero sprite placements; solo platform sessions emit their root icon.
+    let unknown_plain = build_snapshot(None, true, None, &[], Vec::new());
+    assert!(
+        layout(&unknown_plain, 120, 30)
+            .graph
+            .sprite_placements
+            .is_empty()
+    );
+
     let claude_no_agents = build_snapshot(
         Some(SessionPlatform::ClaudeCode),
         true,
@@ -1474,11 +1437,15 @@ fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression
         &[],
         Vec::new(),
     );
-    assert!(
-        layout(&claude_no_agents, 120, 30)
-            .graph
-            .sprite_placements
-            .is_empty()
+    let claude_solo_placements = layout(&claude_no_agents, 120, 30).graph.sprite_placements;
+    assert_eq!(claude_solo_placements.len(), 1);
+    assert_eq!(
+        claude_solo_placements[0].sprite.palette,
+        PaletteKey::ClaudeLead
+    );
+    assert_eq!(
+        claude_solo_placements[0].sprite.variant,
+        SpriteVariant::OctopusAgentWorking0
     );
 
     let ag_non_swarm = build_snapshot(
@@ -1495,11 +1462,12 @@ fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression
         }],
         Vec::new(),
     );
-    assert!(
-        layout(&ag_non_swarm, 120, 30)
-            .graph
-            .sprite_placements
-            .is_empty()
+    let ag_solo_placements = layout(&ag_non_swarm, 120, 30).graph.sprite_placements;
+    assert_eq!(ag_solo_placements.len(), 1);
+    assert_eq!(ag_solo_placements[0].sprite.palette, PaletteKey::Gemini);
+    assert_eq!(
+        ag_solo_placements[0].sprite.variant,
+        SpriteVariant::GeminiLogoWorking0
     );
 
     // Claude Code WITH active subagents emits OctopusLead + OctopusAgent sprite placements.
@@ -1724,7 +1692,7 @@ fn claude_snapshot(
 }
 
 #[test]
-fn claude_octopus_dual_view_renders_crowned_lead_and_colored_subagents_aligned_at_4_rows() {
+fn claude_octopus_unified_view_renders_crowned_lead_and_colored_subagents_aligned_at_4_rows() {
     let now = fixed_now();
     let specs = [
         NodeSpec {
@@ -1771,16 +1739,11 @@ fn claude_octopus_dual_view_renders_crowned_lead_and_colored_subagents_aligned_a
     let claude_root = frame.graph.root.expect("claude root");
     let buf = drawn_buffer(&frame);
 
-    // Compact left `main session` + vertical divider `│` + right `claude ♛` aligned at 4 rows.
-    let div_col = (graph_block.area.x..claude_root.x)
-        .find(|&x| {
-            (0..graph_block.area.height).all(|r| buf[(x, graph_block.area.y + r)].symbol() == "│")
-        })
-        .expect("vertical divider");
-    let left_pane_width = div_col - graph_block.area.x - 1;
-    assert!((22..=28).contains(&left_pane_width), "{left_pane_width}");
+    // Unified tree: `claude ♛` starts at column 0 aligned at 4 rows (no `main session` or divider).
+    let graph_text = frame.text(Region::Graph);
+    assert!(!graph_text.contains("main session"), "{graph_text}");
     assert_eq!(claude_root.height, 4);
-    assert_eq!(claude_root.x, div_col + 2);
+    assert_eq!(claude_root.x, graph_block.area.x);
 
     let root_lines = root_text(&frame);
     let root_joined = root_lines.join("\n");
@@ -1988,7 +1951,7 @@ fn claude_octopus_zero_active_shows_lead_and_no_active_agents_note() {
     assert!(frame.graph.nodes.is_empty());
 
     let graph = frame.text(Region::Graph);
-    assert!(graph.contains("main session"), "{graph}");
+    assert!(!graph.contains("main session"), "{graph}");
     assert!(graph.contains("claude ♛ ○"), "{graph}");
     assert!(graph.contains("(no active agents)"), "{graph}");
     assert!(!graph.contains("finished-task"), "{graph}");
@@ -2262,7 +2225,7 @@ fn rich_mark_never_overflows_at_any_width() {
 }
 
 #[test]
-fn real_claude_code_fixture_end_to_end_octopus_dual_view_and_dense_marks() {
+fn real_claude_code_fixture_end_to_end_octopus_unified_view_and_dense_marks() {
     use app::auto_discovery::detect_with_root;
     use app::discovery::SourceChoice;
     use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL, now};
@@ -2340,13 +2303,16 @@ fn real_claude_code_fixture_end_to_end_octopus_dual_view_and_dense_marks() {
     assert_eq!(active_mascot(&snap), Some(MascotKind::Octopus));
     assert!(snap.tree.agents().count() >= 2);
 
-    // Dual view: main session | claude ♛ + Octopus subagent cards with sprites.
+    // Unified tree: `claude ♛` at column 0 + Octopus subagent cards with sprites.
     let frame = layout(&snap, 160, 50);
     assert_frame_geometry(&frame);
     let text = frame.text(Region::Graph);
-    assert!(text.contains("main session"), "{text}");
-    assert!(text.contains(" │ ") || text.contains('│'), "{text}");
+    assert!(!text.contains("main session"), "{text}");
     assert!(text.contains("claude ♛"), "{text}");
+    assert_eq!(
+        frame.graph.root.expect("claude root").x,
+        frame.block(Region::Graph).expect("graph").area.x
+    );
     let variants: Vec<SpriteVariant> = frame
         .graph
         .sprite_placements
@@ -2510,4 +2476,154 @@ fn stage_noname_animates_spinner_and_mini_sprites_for_bee_and_octopus() {
             assert_eq!(placement_variant(&f0, wait0), wait_var);
         }
     }
+}
+
+#[test]
+fn solo_antigravity_session_renders_gemini_sparkle_without_crown_and_keeps_regular_subagents() {
+    use app::tui::swarm_art::{GEMINI_PALETTE, SoloRootIcon, solo_root_icon};
+
+    let busy0 = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        None,
+        &[],
+        Vec::new(),
+    );
+    let busy1 = busy0.clone().with_tick(1);
+    let idle = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        false,
+        None,
+        &[],
+        Vec::new(),
+    );
+
+    assert_eq!(active_mascot(&busy0), None);
+    assert_eq!(solo_root_icon(&busy0), Some(SoloRootIcon::Gemini));
+
+    let f0 = layout(&busy0, 120, 30);
+    let f1 = layout(&busy1, 120, 30);
+    let fi = layout(&idle, 120, 30);
+    assert_frame_geometry(&f0);
+    assert_frame_geometry(&f1);
+    assert_frame_geometry(&fi);
+
+    let g0 = f0.text(Region::Graph);
+    assert!(g0.contains("main session"), "{g0}");
+    assert!(!g0.contains('♛'), "solo gemini must not show crown:\n{g0}");
+    assert!(!g0.contains("coordinator"), "{g0}");
+    assert_eq!(f0.graph.root.expect("root").height, 4);
+    assert_eq!(
+        drawn_buffer(&f0)[(f0.graph.root.unwrap().x, f0.graph.root.unwrap().y)].fg,
+        GEMINI_PALETTE.accent
+    );
+    assert!(!f0.graph.pixel_cells.is_empty());
+
+    let p0 = &f0.graph.sprite_placements[0];
+    let p1 = &f1.graph.sprite_placements[0];
+    let pi = &fi.graph.sprite_placements[0];
+    assert_eq!(p0.sprite.palette, PaletteKey::Gemini);
+    assert_eq!(p0.sprite.variant, SpriteVariant::GeminiLogoWorking0);
+    assert_eq!(p1.sprite.variant, SpriteVariant::GeminiLogoWorking1);
+    assert_eq!(pi.sprite.variant, SpriteVariant::GeminiLogoIdle);
+
+    // Non-swarm Antigravity session with a regular subagent keeps `main session` + Gemini sparkle
+    // on the left and renders the regular subagent cleanly to the right.
+    let with_reg = build_snapshot(
+        Some(SessionPlatform::Antigravity),
+        true,
+        None,
+        &[NodeSpec {
+            id: "ag-reg",
+            parent: None,
+            kind: Some("Explore"),
+            description: Some("scan repo"),
+            model: Some("gemini-4-neon-high"),
+            state: WorkerState::Working,
+        }],
+        Vec::new(),
+    );
+    assert_eq!(active_mascot(&with_reg), None);
+    assert_eq!(solo_root_icon(&with_reg), Some(SoloRootIcon::Gemini));
+    let fr = layout(&with_reg, 120, 30);
+    assert_frame_geometry(&fr);
+    let gr = fr.text(Region::Graph);
+    assert!(gr.contains("main session"), "{gr}");
+    assert!(!gr.contains('♛'), "{gr}");
+    assert!(gr.contains("scan repo"), "{gr}");
+    assert_eq!(fr.graph.nodes.len(), 1);
+    assert!(fr.graph.nodes[0].area.x > fr.graph.root.unwrap().x + fr.graph.root.unwrap().width);
+    assert_eq!(
+        fr.graph.sprite_placements[0].sprite.variant,
+        SpriteVariant::GeminiLogoWorking0
+    );
+
+    // Narrow degradation: mini Gemini badge on 16-col width and plain text on < MIN_ROOT_BOX_WIDTH.
+    let narrow = layout(&busy0, 18, 12);
+    assert_frame_geometry(&narrow);
+    assert!(narrow.text(Region::Graph).contains('✦'));
+    let tiny = layout(&busy0, 7, 12);
+    assert_frame_geometry(&tiny);
+    assert!(tiny.text(Region::Graph).contains('✦'));
+}
+
+#[test]
+fn solo_claude_session_renders_uncrowned_octopus_and_unknown_platform_stays_plain() {
+    use app::tui::swarm_art::{SoloRootIcon, solo_root_icon};
+
+    let busy0 = build_snapshot(
+        Some(SessionPlatform::ClaudeCode),
+        true,
+        None,
+        &[],
+        Vec::new(),
+    );
+    let busy1 = busy0.clone().with_tick(1);
+    let idle = build_snapshot(
+        Some(SessionPlatform::ClaudeCode),
+        false,
+        None,
+        &[],
+        Vec::new(),
+    );
+
+    assert_eq!(active_mascot(&busy0), None);
+    assert_eq!(solo_root_icon(&busy0), Some(SoloRootIcon::Claude));
+
+    let f0 = layout(&busy0, 120, 30);
+    let f1 = layout(&busy1, 120, 30);
+    let fi = layout(&idle, 120, 30);
+    assert_frame_geometry(&f0);
+    assert_frame_geometry(&f1);
+    assert_frame_geometry(&fi);
+
+    let g0 = f0.text(Region::Graph);
+    assert!(g0.contains("main session"), "{g0}");
+    assert!(!g0.contains('♛'), "solo claude must not show crown:\n{g0}");
+    assert!(!g0.contains("claude ♛"), "{g0}");
+    assert_eq!(f0.graph.root.expect("root").height, 4);
+    assert_eq!(
+        drawn_buffer(&f0)[(f0.graph.root.unwrap().x, f0.graph.root.unwrap().y)].fg,
+        CLAUDE_LEAD_PALETTE.accent
+    );
+    assert!(!f0.graph.pixel_cells.is_empty());
+
+    let p0 = &f0.graph.sprite_placements[0];
+    let p1 = &f1.graph.sprite_placements[0];
+    let pi = &fi.graph.sprite_placements[0];
+    assert_eq!(p0.sprite.palette, PaletteKey::ClaudeLead);
+    assert_eq!(p0.sprite.variant, SpriteVariant::OctopusAgentWorking0);
+    assert_eq!(p1.sprite.variant, SpriteVariant::OctopusAgentWorking1);
+    assert_eq!(pi.sprite.variant, SpriteVariant::OctopusAgentWaiting);
+    assert!(root_text(&fi)[1].contains('z'));
+
+    // Unknown platform (`None`) stays 100% plain with zero sprites.
+    let plain = build_snapshot(None, true, None, &[], Vec::new());
+    assert_eq!(active_mascot(&plain), None);
+    assert_eq!(solo_root_icon(&plain), None);
+    let fp = layout(&plain, 120, 30);
+    assert_frame_geometry(&fp);
+    assert!(fp.text(Region::Graph).contains("main session"));
+    assert!(fp.graph.pixel_cells.is_empty());
+    assert!(fp.graph.sprite_placements.is_empty());
 }

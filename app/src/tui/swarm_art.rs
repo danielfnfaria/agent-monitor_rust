@@ -77,6 +77,16 @@ pub const CLAUDE_LEAD_PALETTE: BeePalette = BeePalette {
     stripe: Color::Rgb(0x4D, 0x1D, 0x12),
 };
 
+/// Antigravity / Gemini solo-session vibrant sparkle gradient palette
+/// (`#ffffff` center -> `#60c5ff` sky cyan -> `#4285f4` electric blue -> `#8b5cf6` violet tips).
+pub const GEMINI_PALETTE: BeePalette = BeePalette {
+    accent: Color::Rgb(0x60, 0xC5, 0xFF),
+    light: Color::Rgb(0xFF, 0xFF, 0xFF),
+    body: Color::Rgb(0x60, 0xC5, 0xFF),
+    shade: Color::Rgb(0x42, 0x85, 0xF4),
+    stripe: Color::Rgb(0x8B, 0x5C, 0xF6),
+};
+
 /// Vibrant Swarm board roster palette (blue/indigo, cyan/teal, orange/coral,
 /// purple/violet, pink/rose, mint/green, sky/cerulean, coral/red).
 pub const WORKER_PALETTES: [BeePalette; 8] = [
@@ -167,14 +177,23 @@ const WING_MUTED_SHADE: Color = Color::Rgb(0x55, 0x5E, 0x6B);
 /// Deep dark pixel for the bee's eye.
 const EYE_DARK: Color = Color::Rgb(0x14, 0x12, 0x1A);
 
-/// Mascot theme active for the current session's dual-view graph.
+/// Mascot theme active for the current session's unified tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MascotKind {
     Bee,
     Octopus,
 }
 
-/// Shared contract: selects the active mascot dual-view for `snapshot`:
+/// Platform-specific root icon for sessions that do not activate a full
+/// multi-agent mascot tree (Antigravity/Gemini without swarm workers, or
+/// Claude Code solo session with an empty agent tree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoloRootIcon {
+    Gemini,
+    Claude,
+}
+
+/// Shared contract: selects the active mascot tree for `snapshot`:
 /// - Antigravity session with at least one `kind == Some("swarm")` node -> `Bee`
 /// - Claude Code session with at least one agent/subagent in the tree -> `Octopus`
 /// - Otherwise `None` (standard single `main session` view).
@@ -185,6 +204,21 @@ pub fn active_mascot(snapshot: &Snapshot) -> Option<MascotKind> {
         }
         Some(SessionPlatform::ClaudeCode) if !snapshot.tree.is_empty() => Some(MascotKind::Octopus),
         _ => None,
+    }
+}
+
+/// Selects the solo-session root icon when [`active_mascot`] is `None`:
+/// - Antigravity without swarm workers -> `Gemini`
+/// - Claude Code with empty tree -> `Claude`
+/// - Unknown platform (`None`) -> `None`
+pub fn solo_root_icon(snapshot: &Snapshot) -> Option<SoloRootIcon> {
+    if active_mascot(snapshot).is_some() {
+        return None;
+    }
+    match snapshot.session.platform {
+        Some(SessionPlatform::Antigravity) => Some(SoloRootIcon::Gemini),
+        Some(SessionPlatform::ClaudeCode) => Some(SoloRootIcon::Claude),
+        None => None,
     }
 }
 
@@ -736,6 +770,131 @@ pub fn render_mini_bee(kind: BeeKind, palette: BeePalette) -> [SpriteGlyph; MINI
     }
 }
 
+const GEMINI_SPARKLE_0: PixelGrid = [
+    [
+        Pixel::Light,
+        Pixel::Empty,
+        Pixel::Stripe,
+        Pixel::Empty,
+        Pixel::Empty,
+    ],
+    [
+        Pixel::Shade,
+        Pixel::Body,
+        Pixel::Light,
+        Pixel::Body,
+        Pixel::Shade,
+    ],
+    [
+        Pixel::Empty,
+        Pixel::Shade,
+        Pixel::Body,
+        Pixel::Shade,
+        Pixel::Light,
+    ],
+    [
+        Pixel::Empty,
+        Pixel::Empty,
+        Pixel::Stripe,
+        Pixel::Empty,
+        Pixel::Empty,
+    ],
+];
+
+const GEMINI_SPARKLE_1: PixelGrid = [
+    [
+        Pixel::Empty,
+        Pixel::Empty,
+        Pixel::Shade,
+        Pixel::Empty,
+        Pixel::Light,
+    ],
+    [
+        Pixel::Body,
+        Pixel::Light,
+        Pixel::Light,
+        Pixel::Light,
+        Pixel::Body,
+    ],
+    [
+        Pixel::Light,
+        Pixel::Shade,
+        Pixel::Body,
+        Pixel::Shade,
+        Pixel::Empty,
+    ],
+    [
+        Pixel::Empty,
+        Pixel::Empty,
+        Pixel::Shade,
+        Pixel::Empty,
+        Pixel::Empty,
+    ],
+];
+
+const GEMINI_SPARKLE_IDLE: PixelGrid = [
+    [
+        Pixel::Empty,
+        Pixel::Empty,
+        Pixel::Stripe,
+        Pixel::Empty,
+        Pixel::Empty,
+    ],
+    [
+        Pixel::Stripe,
+        Pixel::Shade,
+        Pixel::Body,
+        Pixel::Shade,
+        Pixel::Stripe,
+    ],
+    [
+        Pixel::Empty,
+        Pixel::Stripe,
+        Pixel::Shade,
+        Pixel::Stripe,
+        Pixel::Empty,
+    ],
+    [
+        Pixel::Empty,
+        Pixel::Empty,
+        Pixel::Stripe,
+        Pixel::Empty,
+        Pixel::Empty,
+    ],
+];
+
+/// Renders a full 5x2 half-block Gemini 4-point sparkle (`✦`) sprite.
+pub fn render_gemini_logo(busy: bool, tick: u64) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let grid = if !busy {
+        &GEMINI_SPARKLE_IDLE
+    } else if tick % 2 == 0 {
+        &GEMINI_SPARKLE_0
+    } else {
+        &GEMINI_SPARKLE_1
+    };
+    render_pixel_grid(grid, GEMINI_PALETTE, false, false)
+}
+
+/// Compact 2-cell Gemini sparkle badge for degraded 3-line cards.
+pub fn render_mini_gemini_logo(busy: bool, tick: u64) -> [SpriteGlyph; MINI_BEE_WIDTH] {
+    [
+        SpriteGlyph {
+            ch: '✦',
+            fg: Some(if busy {
+                GEMINI_PALETTE.light
+            } else {
+                GEMINI_PALETTE.accent
+            }),
+            bg: None,
+        },
+        SpriteGlyph {
+            ch: if busy && tick % 2 == 1 { '✧' } else { ' ' },
+            fg: Some(GEMINI_PALETTE.stripe),
+            bg: None,
+        },
+    ]
+}
+
 /// Human-readable status text and accent color for a swarm worker's lifecycle state.
 pub fn worker_status_badge(state: AgentState) -> (&'static str, &'static str, Color) {
     match state {
@@ -805,10 +964,14 @@ pub enum SpriteVariant {
     MiniOctopusWorking1,
     MiniOctopusWaiting,
     MiniOctopusStopped,
+    GeminiLogoWorking0,
+    GeminiLogoWorking1,
+    GeminiLogoIdle,
+    MiniGeminiLogo,
 }
 
 impl SpriteVariant {
-    /// Stable slot index (`0..24`, strictly below [`SPRITE_VARIANT_STRIDE`]) used to derive collision-free Kitty image IDs.
+    /// Stable slot index (`0..28`, strictly below [`SPRITE_VARIANT_STRIDE`]) used to derive collision-free Kitty image IDs.
     pub const fn slot_index(self) -> u32 {
         match self {
             Self::QueenWorking0 => 0,
@@ -835,6 +998,10 @@ impl SpriteVariant {
             Self::MiniOctopusStopped => 21,
             Self::MiniWorkerWorking1 => 22,
             Self::MiniOctopusWorking1 => 23,
+            Self::GeminiLogoWorking0 => 24,
+            Self::GeminiLogoWorking1 => 25,
+            Self::GeminiLogoIdle => 26,
+            Self::MiniGeminiLogo => 27,
         }
     }
 
@@ -851,11 +1018,12 @@ impl SpriteVariant {
                 | Self::MiniOctopusWorking1
                 | Self::MiniOctopusWaiting
                 | Self::MiniOctopusStopped
+                | Self::MiniGeminiLogo
         )
     }
 }
 
-const _: () = assert!(SpriteVariant::MiniOctopusWorking1.slot_index() < SPRITE_VARIANT_STRIDE);
+const _: () = assert!(SpriteVariant::MiniGeminiLogo.slot_index() < SPRITE_VARIANT_STRIDE);
 
 /// Lifecycle brightness/saturation modifier for a worker palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -888,6 +1056,7 @@ impl PaletteTone {
 pub enum PaletteKey {
     Queen,
     ClaudeLead,
+    Gemini,
     Worker { index: u8, tone: PaletteTone },
 }
 
@@ -899,12 +1068,13 @@ impl PaletteKey {
         }
     }
 
-    /// Stable palette index (`0..=25`) used to derive collision-free Kitty image IDs.
+    /// Stable palette index (`0..=26`) used to derive collision-free Kitty image IDs.
     pub const fn slot_index(self) -> u32 {
         match self {
             Self::Queen => 0,
             Self::ClaudeLead => 1,
-            Self::Worker { index, tone } => 2 + (index as u32) * 3 + tone.slot_offset(),
+            Self::Gemini => 2,
+            Self::Worker { index, tone } => 3 + (index as u32) * 3 + tone.slot_offset(),
         }
     }
 
@@ -913,6 +1083,7 @@ impl PaletteKey {
         match self {
             Self::Queen => QUEEN_PALETTE,
             Self::ClaudeLead => CLAUDE_LEAD_PALETTE,
+            Self::Gemini => GEMINI_PALETTE,
             Self::Worker { index, tone } => {
                 let base = WORKER_PALETTES[(index as usize) % WORKER_PALETTES.len()];
                 match tone {
@@ -1427,6 +1598,76 @@ mod hd_grids {
         [O, O, S, L, S, L, S, O],
         [O, O, O, S, O, S, O, O],
     ];
+
+    // Smooth curved 4-point Gemini sparkle (`✦`, 20x16 -> 80x64 RGBA)
+    // Gradient: L (#ffffff) -> B (#60c5ff) -> D (#4285f4) -> S (#8b5cf6)
+    pub(super) const HD_GEMINI_WORKING_0: HdGrid = [
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+        [O, O, O, G, O, O, O, O, S, D, D, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, D, B, B, D, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, D, B, L, L, B, D, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, D, B, L, L, L, L, B, D, O, O, O, O, O, O],
+        [O, O, O, O, D, D, B, L, L, L, L, L, L, B, D, D, O, O, O, O],
+        [S, S, S, D, B, B, L, L, L, L, L, L, L, L, B, B, D, S, S, S],
+        [S, S, S, D, B, B, L, L, L, L, L, L, L, L, B, B, D, S, S, S],
+        [O, O, O, O, D, D, B, L, L, L, L, L, L, B, D, D, O, O, O, O],
+        [O, O, O, O, O, O, D, B, L, L, L, L, B, D, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, D, B, L, L, B, D, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, D, B, B, D, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, S, D, D, S, O, O, O, O, G, O, O, O],
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_GEMINI_WORKING_1: HdGrid = [
+        [O, O, O, O, O, O, O, O, O, D, D, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, B, B, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, D, B, B, D, O, O, O, O, G, O, O, O],
+        [O, O, O, O, O, O, O, O, B, L, L, B, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, B, L, L, L, L, B, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, B, L, L, L, L, L, L, B, O, O, O, O, O, O],
+        [O, O, O, O, B, B, L, L, L, L, L, L, L, L, B, B, O, O, O, O],
+        [D, D, B, B, L, L, L, L, L, L, L, L, L, L, L, L, B, B, D, D],
+        [D, D, B, B, L, L, L, L, L, L, L, L, L, L, L, L, B, B, D, D],
+        [O, O, O, O, B, B, L, L, L, L, L, L, L, L, B, B, O, O, O, O],
+        [O, O, O, O, O, O, B, L, L, L, L, L, L, B, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, B, L, L, L, L, B, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, B, L, L, B, O, O, O, O, O, O, O, O],
+        [O, O, O, G, O, O, O, O, D, B, B, D, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, B, B, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, D, D, O, O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_GEMINI_IDLE: HdGrid = [
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, S, S, S, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, S, D, D, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, S, D, B, B, D, S, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, S, D, B, B, B, B, D, S, O, O, O, O, O, O],
+        [O, O, O, O, S, S, D, B, B, L, L, B, B, D, S, S, O, O, O, O],
+        [S, S, S, S, D, D, B, B, L, L, L, L, B, B, D, D, S, S, S, S],
+        [S, S, S, S, D, D, B, B, L, L, L, L, B, B, D, D, S, S, S, S],
+        [O, O, O, O, S, S, D, B, B, L, L, B, B, D, S, S, O, O, O, O],
+        [O, O, O, O, O, O, S, D, B, B, B, B, D, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, S, D, B, B, D, S, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, S, D, D, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, S, S, S, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, S, S, O, O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_GEMINI: MiniHdGrid = [
+        [O, O, O, S, S, O, O, O],
+        [O, O, O, D, D, O, O, O],
+        [O, O, D, B, B, D, O, O],
+        [S, D, B, L, L, B, D, S],
+        [S, D, B, L, L, B, D, S],
+        [O, O, D, B, B, D, O, O],
+        [O, O, O, D, D, O, O, O],
+        [O, O, O, S, S, O, O, O],
+    ];
 }
 
 fn upscale_nearest<const W: usize, const H: usize>(
@@ -1542,6 +1783,14 @@ pub fn rasterize_sprite_rgba(key: SpriteKey) -> RasterizedSprite {
         SpriteVariant::MiniOctopusStopped => {
             upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_STOPPED, palette, false)
         }
+        SpriteVariant::GeminiLogoWorking0 => {
+            upscale_nearest(&hd_grids::HD_GEMINI_WORKING_0, palette, false)
+        }
+        SpriteVariant::GeminiLogoWorking1 => {
+            upscale_nearest(&hd_grids::HD_GEMINI_WORKING_1, palette, false)
+        }
+        SpriteVariant::GeminiLogoIdle => upscale_nearest(&hd_grids::HD_GEMINI_IDLE, palette, false),
+        SpriteVariant::MiniGeminiLogo => upscale_nearest(&hd_grids::HD_MINI_GEMINI, palette, false),
     }
 }
 
@@ -1739,6 +1988,10 @@ mod tests {
             SpriteVariant::MiniOctopusWorking1,
             SpriteVariant::MiniOctopusWaiting,
             SpriteVariant::MiniOctopusStopped,
+            SpriteVariant::GeminiLogoWorking0,
+            SpriteVariant::GeminiLogoWorking1,
+            SpriteVariant::GeminiLogoIdle,
+            SpriteVariant::MiniGeminiLogo,
         ];
         for idx in 0..WORKER_PALETTES.len() as u8 {
             for tone in [
@@ -1753,7 +2006,11 @@ mod tests {
                 }
             }
         }
-        for p in [PaletteKey::Queen, PaletteKey::ClaudeLead] {
+        for p in [
+            PaletteKey::Queen,
+            PaletteKey::ClaudeLead,
+            PaletteKey::Gemini,
+        ] {
             for v in variants {
                 let id = p.slot_index() * SPRITE_VARIANT_STRIDE + v.slot_index();
                 assert!(seen.insert(id), "duplicate lead slot id {id}");

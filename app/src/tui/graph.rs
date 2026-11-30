@@ -14,11 +14,12 @@ use super::frame::{
 };
 use super::layout::{MainSession, Snapshot, abbreviate_model, indicator};
 use super::swarm_art::{
-    BeeKind, BeePalette, CLAUDE_LEAD_PALETTE, CROWN_BRIGHT, MINI_BEE_WIDTH, MascotKind,
-    OctopusKind, PaletteKey, PixelCell, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT, SPRITE_WIDTH,
-    SpriteGlyph, SpriteKey, SpritePlacement, SpriteVariant, WORKING_GREEN, active_mascot,
-    effective_octopus_palette, effective_worker_palette, is_swarm_worker, octopus_label,
-    octopus_palette_key, render_bee, render_mini_bee, render_mini_octopus, render_octopus,
+    BeeKind, BeePalette, CLAUDE_LEAD_PALETTE, CROWN_BRIGHT, GEMINI_PALETTE, MINI_BEE_WIDTH,
+    MascotKind, OctopusKind, PaletteKey, PixelCell, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT,
+    SPRITE_WIDTH, SoloRootIcon, SpriteGlyph, SpriteKey, SpritePlacement, SpriteVariant,
+    WORKING_GREEN, active_mascot, effective_octopus_palette, effective_worker_palette,
+    is_swarm_worker, octopus_label, octopus_palette_key, render_bee, render_gemini_logo,
+    render_mini_bee, render_mini_gemini_logo, render_mini_octopus, render_octopus, solo_root_icon,
     worker_label, worker_status_badge,
 };
 use super::theme::{Family, Role};
@@ -50,12 +51,6 @@ const MAX_ROOT_WIDTH: usize = 30;
 const MAX_MARK_MASCOT_WIDTH: usize = 28;
 const MAX_SWARM_ROOT_WIDTH: usize = 34;
 const MIN_ROOT_WIDTH: usize = 12;
-/// Minimum graph area width (in columns) required for side-by-side Session + Swarm panes.
-const DUAL_VIEW_MIN_COLS: usize = 56;
-/// Width of the subtle vertical divider between Session and Swarm views (` │ `).
-const DUAL_DIVIDER_WIDTH: usize = 3;
-const COMPACT_SESSION_MIN_WIDTH: usize = 22;
-const COMPACT_SESSION_MAX_WIDTH: usize = 28;
 const ARROW: &str = "▶";
 /// Dotted dash of the connector, between the trunk and the arrow (18.6).
 /// Dot that touches the border of the source box, on the exit line.
@@ -199,19 +194,10 @@ struct Node<'a> {
     target: bool,
 }
 
-/// The tree to draw: either a single view (standard sessions) or dual
-/// side-by-side views (Session on the left + Coordinator Swarm on the right).
+/// The horizontal tree to draw: standard `main session` or mascot-rooted
+/// (`coordinator ♛` / `claude ♛`).
 pub struct Graph<'a> {
-    mode: GraphMode<'a>,
-}
-
-enum GraphMode<'a> {
-    Single(PaneGraph<'a>),
-    Dual {
-        left: PaneGraph<'a>,
-        right: PaneGraph<'a>,
-        natural_left_width: usize,
-    },
+    pane: PaneGraph<'a>,
 }
 
 /// Single-pane tree to draw: running agents (plus alive mascot agents in mascot mode)
@@ -223,7 +209,13 @@ struct PaneGraph<'a> {
     live_count: usize,
     has_passthrough: bool,
     mascot: Option<MascotKind>,
-    suppress_empty_placeholder: bool,
+    solo_icon: Option<SoloRootIcon>,
+}
+
+#[derive(Clone, Copy)]
+enum RootStyle {
+    Mascot(MascotKind),
+    Solo(SoloRootIcon),
 }
 
 /// Result of positioning one stage.
@@ -243,54 +235,16 @@ struct Plan {
 
 impl<'a> Graph<'a> {
     pub fn new(i: &'a Snapshot) -> Self {
-        let natural_left_width = natural_session_root_width(&i.session);
-        match active_mascot(i) {
-            None => Self {
-                mode: GraphMode::Single(PaneGraph::new_standard(i)),
-            },
-            Some(MascotKind::Bee) => {
-                let swarm_roots = swarm_root_set(&i.tree);
-                let left = PaneGraph::new_session_excluding(i, &swarm_roots);
-                let right = PaneGraph::new_swarm_only(i, &swarm_roots);
-                Self {
-                    mode: GraphMode::Dual {
-                        left,
-                        right,
-                        natural_left_width,
-                    },
-                }
-            }
-            Some(MascotKind::Octopus) => {
-                let left = PaneGraph::new_empty_session(i);
-                let right = PaneGraph::new_octopus_only(i);
-                Self {
-                    mode: GraphMode::Dual {
-                        left,
-                        right,
-                        natural_left_width,
-                    },
-                }
-            }
-        }
+        let pane = match active_mascot(i) {
+            None => PaneGraph::new_standard(i),
+            Some(MascotKind::Bee) => PaneGraph::new_swarm(i),
+            Some(MascotKind::Octopus) => PaneGraph::new_octopus(i),
+        };
+        Self { pane }
     }
 
     pub fn requested_height(&self, width: u16) -> u16 {
-        match &self.mode {
-            GraphMode::Single(pane) => pane.requested_height(width),
-            GraphMode::Dual {
-                left,
-                right,
-                natural_left_width,
-            } => {
-                match split_dual_widths(width as usize, !left.nodes.is_empty(), *natural_left_width)
-                {
-                    None => right.requested_height(width),
-                    Some((left_w, _, right_w)) => left
-                        .requested_height(left_w as u16)
-                        .max(right.requested_height(right_w as u16)),
-                }
-            }
-        }
+        self.pane.requested_height(width)
     }
 
     pub fn compose(
@@ -300,22 +254,7 @@ impl<'a> Graph<'a> {
         screen_y: u16,
         force: Option<Stage>,
     ) -> Composition {
-        match &self.mode {
-            GraphMode::Single(pane) => pane.compose(width, height, screen_y, force),
-            GraphMode::Dual {
-                left,
-                right,
-                natural_left_width,
-            } => {
-                match split_dual_widths(width as usize, !left.nodes.is_empty(), *natural_left_width)
-                {
-                    None => right.compose(width, height, screen_y, force),
-                    Some((left_w, div_w, right_w)) => {
-                        compose_dual(left, right, left_w, div_w, right_w, height, screen_y, force)
-                    }
-                }
-            }
-        }
+        self.pane.compose(width, height, screen_y, force)
     }
 }
 
@@ -323,41 +262,12 @@ impl<'a> PaneGraph<'a> {
     fn new_standard(i: &'a Snapshot) -> Self {
         let keep = i.tree.closed_ancestors_on_path();
         let mut nodes = Vec::new();
-        descend(
-            &i.tree,
-            &Parent::Session,
-            None,
-            1,
-            &keep,
-            None,
-            RootFilter::All,
-            &mut nodes,
-        );
-        Self::from_nodes(i, nodes, None, false)
+        descend(&i.tree, &Parent::Session, None, 1, &keep, None, &mut nodes);
+        Self::from_nodes(i, nodes, None, solo_root_icon(i))
     }
 
-    fn new_empty_session(i: &'a Snapshot) -> Self {
-        Self::from_nodes(i, Vec::new(), None, true)
-    }
-
-    fn new_session_excluding(i: &'a Snapshot, swarm_roots: &BTreeSet<AgentId>) -> Self {
-        let keep = session_keep_set(&i.tree, swarm_roots);
-        let mut nodes = Vec::new();
-        descend(
-            &i.tree,
-            &Parent::Session,
-            None,
-            1,
-            &keep,
-            None,
-            RootFilter::Exclude(swarm_roots),
-            &mut nodes,
-        );
-        Self::from_nodes(i, nodes, None, true)
-    }
-
-    fn new_swarm_only(i: &'a Snapshot, swarm_roots: &BTreeSet<AgentId>) -> Self {
-        let keep = swarm_keep_set(&i.tree, swarm_roots);
+    fn new_swarm(i: &'a Snapshot) -> Self {
+        let keep = swarm_keep_set(&i.tree);
         let mut nodes = Vec::new();
         descend(
             &i.tree,
@@ -366,13 +276,12 @@ impl<'a> PaneGraph<'a> {
             1,
             &keep,
             Some(MascotKind::Bee),
-            RootFilter::Only(swarm_roots),
             &mut nodes,
         );
-        Self::from_nodes(i, nodes, Some(MascotKind::Bee), false)
+        Self::from_nodes(i, nodes, Some(MascotKind::Bee), None)
     }
 
-    fn new_octopus_only(i: &'a Snapshot) -> Self {
+    fn new_octopus(i: &'a Snapshot) -> Self {
         let keep = octopus_keep_set(&i.tree);
         let mut nodes = Vec::new();
         descend(
@@ -382,17 +291,16 @@ impl<'a> PaneGraph<'a> {
             1,
             &keep,
             Some(MascotKind::Octopus),
-            RootFilter::All,
             &mut nodes,
         );
-        Self::from_nodes(i, nodes, Some(MascotKind::Octopus), false)
+        Self::from_nodes(i, nodes, Some(MascotKind::Octopus), None)
     }
 
     fn from_nodes(
         i: &'a Snapshot,
         nodes: Vec<Node<'a>>,
         mascot: Option<MascotKind>,
-        suppress_empty_placeholder: bool,
+        solo_icon: Option<SoloRootIcon>,
     ) -> Self {
         let max_column = nodes.iter().map(|n| n.column).max().unwrap_or(0);
         let live_count = nodes.iter().filter(|n| n.live).count();
@@ -404,21 +312,24 @@ impl<'a> PaneGraph<'a> {
             live_count,
             has_passthrough,
             mascot,
-            suppress_empty_placeholder,
+            solo_icon,
         }
     }
 
+    fn root_style(&self) -> Option<RootStyle> {
+        self.mascot
+            .map(RootStyle::Mascot)
+            .or_else(|| self.solo_icon.map(RootStyle::Solo))
+    }
+
     fn effective_root_width(&self, cols: usize) -> usize {
-        if self.suppress_empty_placeholder && self.nodes.is_empty() {
-            return cols;
-        }
-        let Some(mascot) = self.mascot else {
+        let Some(style) = self.root_style() else {
             return root_width(cols);
         };
         if cols < 8 {
             return cols;
         }
-        let natural = natural_mascot_root_width(&self.i.session, mascot);
+        let natural = natural_root_style_width(&self.i.session, style);
         MAX_SWARM_ROOT_WIDTH
             .min(natural)
             .min((cols / 3).max(MIN_ROOT_WIDTH))
@@ -542,7 +453,7 @@ impl<'a> PaneGraph<'a> {
 
     /// Lines of the root: content plus the two border lines (if there is a box).
     fn root_height(&self, root_w: usize) -> usize {
-        if self.mascot.is_some() {
+        if self.root_style().is_some() {
             self.swarm_root_height(root_w)
         } else {
             self.root_lines(root_w).0.len()
@@ -773,7 +684,7 @@ impl<'a> PaneGraph<'a> {
         let mut sprite_placements: Vec<SpritePlacement> = Vec::new();
 
         // Compute root height up front so `positions` places children relative to it.
-        let (standard_root, rh) = if self.mascot.is_some() {
+        let (standard_root, rh) = if self.root_style().is_some() {
             (None, self.swarm_root_height(root_w).min(rows))
         } else {
             let (mut lines, glyph, marks) = self.root_lines(root_w);
@@ -791,9 +702,9 @@ impl<'a> PaneGraph<'a> {
         );
 
         // Root.
-        if let Some(mascot) = self.mascot {
+        if let Some(style) = self.root_style() {
             self.draw_mascot_root(
-                mascot,
+                style,
                 &mut grid,
                 &mut highlights,
                 &mut pixel_cells,
@@ -1076,7 +987,7 @@ impl<'a> PaneGraph<'a> {
         }
 
         // Empty state and indicator of hidden ones.
-        if self.nodes.is_empty() && !self.suppress_empty_placeholder {
+        if self.nodes.is_empty() {
             let msg = match self.mascot {
                 Some(MascotKind::Bee) => "(no active workers)",
                 Some(MascotKind::Octopus) => "(no active agents)",
@@ -1134,13 +1045,13 @@ impl<'a> PaneGraph<'a> {
         }
     }
 
-    /// Lead mascot root card (`coordinator ♛` Queen Bee or `claude ♛` Crowned Octopus):
-    /// pixel-art sprite with 3-prong gold crown, lead border & crown badge (`♛`),
-    /// preserving session model, effort, advisor, and working/waiting status.
+    /// Root card with pixel-art sprite:
+    /// - `coordinator ♛` Queen Bee or `claude ♛` Crowned Octopus (multi-agent mascot mode)
+    /// - `main session` Gemini Sparkle ✦ or uncrowned Claude Octopus (solo/standard platform mode)
     #[allow(clippy::too_many_arguments)]
     fn draw_mascot_root(
         &self,
-        mascot: MascotKind,
+        style: RootStyle,
         grid: &mut Grid,
         highlights: &mut Vec<Highlight>,
         pixel_cells: &mut Vec<PixelCell>,
@@ -1155,18 +1066,33 @@ impl<'a> PaneGraph<'a> {
         }
         let s = &self.i.session;
         let theme = &self.i.theme;
-        let (palette, palette_key, titles): (BeePalette, PaletteKey, &[&str]) = match mascot {
-            MascotKind::Bee => (
-                QUEEN_PALETTE,
-                PaletteKey::Queen,
-                &["coordinator ♛", "coord ♛", "♛"],
-            ),
-            MascotKind::Octopus => (
-                CLAUDE_LEAD_PALETTE,
-                PaletteKey::ClaudeLead,
-                &["claude ♛", "♛"],
-            ),
-        };
+        let (palette, palette_key, titles, narrow_prefix): (BeePalette, PaletteKey, &[&str], &str) =
+            match style {
+                RootStyle::Mascot(MascotKind::Bee) => (
+                    QUEEN_PALETTE,
+                    PaletteKey::Queen,
+                    &["coordinator ♛", "coord ♛", "♛"],
+                    "♛ ",
+                ),
+                RootStyle::Mascot(MascotKind::Octopus) => (
+                    CLAUDE_LEAD_PALETTE,
+                    PaletteKey::ClaudeLead,
+                    &["claude ♛", "♛"],
+                    "♛ ",
+                ),
+                RootStyle::Solo(SoloRootIcon::Gemini) => (
+                    GEMINI_PALETTE,
+                    PaletteKey::Gemini,
+                    &["main session", "main"],
+                    "✦ ",
+                ),
+                RootStyle::Solo(SoloRootIcon::Claude) => (
+                    CLAUDE_LEAD_PALETTE,
+                    PaletteKey::ClaudeLead,
+                    &["main session", "main"],
+                    "● ",
+                ),
+            };
         let gold = palette.accent;
         let status_color = if s.busy { WORKING_GREEN } else { SLEEP_MUTED };
         let status_glyph = if s.busy { "●" } else { "○" };
@@ -1176,7 +1102,7 @@ impl<'a> PaneGraph<'a> {
         if width < MIN_ROOT_BOX_WIDTH {
             let mut plain: Vec<(String, bool)> = Vec::new();
             let mut m = LineBuilder::new();
-            m.fixed("♛ ").fixed(status_glyph);
+            m.fixed(narrow_prefix).fixed(status_glyph);
             plain.push((m.up_to(width), true));
             let mut m = LineBuilder::new();
             root_value(&mut m, s.model.as_deref());
@@ -1431,19 +1357,32 @@ impl<'a> PaneGraph<'a> {
             }
         }
 
-        // Overlay pixel-art lead mascot sprite (full 5x2 or compact 2-cell mini).
+        // Overlay pixel-art root sprite (full 5x2 or compact 2-cell mini).
+        let solo_claude_state = if s.busy {
+            AgentState::Running
+        } else {
+            AgentState::Completed
+        };
         if let Some(col0) = sprite_start_col {
-            let sprite = match mascot {
-                MascotKind::Bee => render_bee(
+            let sprite = match style {
+                RootStyle::Mascot(MascotKind::Bee) => render_bee(
                     BeeKind::Queen {
                         busy: s.busy,
                         tick: self.i.tick,
                     },
                     palette,
                 ),
-                MascotKind::Octopus => render_octopus(
+                RootStyle::Mascot(MascotKind::Octopus) => render_octopus(
                     OctopusKind::Lead {
                         busy: s.busy,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                RootStyle::Solo(SoloRootIcon::Gemini) => render_gemini_logo(s.busy, self.i.tick),
+                RootStyle::Solo(SoloRootIcon::Claude) => render_octopus(
+                    OctopusKind::Agent {
+                        state: solo_claude_state,
                         tick: self.i.tick,
                     },
                     palette,
@@ -1465,15 +1404,37 @@ impl<'a> PaneGraph<'a> {
                 && col0 + SPRITE_WIDTH <= grid.cols
                 && root_y + 1 + SPRITE_HEIGHT <= grid.rows
             {
-                let variant = match (mascot, s.busy) {
-                    (MascotKind::Bee, true) if self.i.tick % 2 == 0 => SpriteVariant::QueenWorking0,
-                    (MascotKind::Bee, true) => SpriteVariant::QueenWorking1,
-                    (MascotKind::Bee, false) => SpriteVariant::QueenWaiting,
-                    (MascotKind::Octopus, true) if self.i.tick % 2 == 0 => {
+                let variant = match (style, s.busy) {
+                    (RootStyle::Mascot(MascotKind::Bee), true) if self.i.tick % 2 == 0 => {
+                        SpriteVariant::QueenWorking0
+                    }
+                    (RootStyle::Mascot(MascotKind::Bee), true) => SpriteVariant::QueenWorking1,
+                    (RootStyle::Mascot(MascotKind::Bee), false) => SpriteVariant::QueenWaiting,
+                    (RootStyle::Mascot(MascotKind::Octopus), true) if self.i.tick % 2 == 0 => {
                         SpriteVariant::OctopusLeadWorking0
                     }
-                    (MascotKind::Octopus, true) => SpriteVariant::OctopusLeadWorking1,
-                    (MascotKind::Octopus, false) => SpriteVariant::OctopusLeadWaiting,
+                    (RootStyle::Mascot(MascotKind::Octopus), true) => {
+                        SpriteVariant::OctopusLeadWorking1
+                    }
+                    (RootStyle::Mascot(MascotKind::Octopus), false) => {
+                        SpriteVariant::OctopusLeadWaiting
+                    }
+                    (RootStyle::Solo(SoloRootIcon::Gemini), true) if self.i.tick % 2 == 0 => {
+                        SpriteVariant::GeminiLogoWorking0
+                    }
+                    (RootStyle::Solo(SoloRootIcon::Gemini), true) => {
+                        SpriteVariant::GeminiLogoWorking1
+                    }
+                    (RootStyle::Solo(SoloRootIcon::Gemini), false) => SpriteVariant::GeminiLogoIdle,
+                    (RootStyle::Solo(SoloRootIcon::Claude), true) if self.i.tick % 2 == 0 => {
+                        SpriteVariant::OctopusAgentWorking0
+                    }
+                    (RootStyle::Solo(SoloRootIcon::Claude), true) => {
+                        SpriteVariant::OctopusAgentWorking1
+                    }
+                    (RootStyle::Solo(SoloRootIcon::Claude), false) => {
+                        SpriteVariant::OctopusAgentWaiting
+                    }
                 };
                 sprite_placements.push(SpritePlacement {
                     col: col0 as u16,
@@ -1486,10 +1447,7 @@ impl<'a> PaneGraph<'a> {
                     },
                 });
             } else if rh == 2 && col0 + MINI_BEE_WIDTH <= grid.cols && root_y + 2 <= grid.rows {
-                let variant = match mascot {
-                    MascotKind::Bee => SpriteVariant::MiniQueen,
-                    MascotKind::Octopus => SpriteVariant::MiniOctopusLead,
-                };
+                let variant = root_mini_variant(style, s.busy, self.i.tick);
                 sprite_placements.push(SpritePlacement {
                     col: col0 as u16,
                     row: screen_y + (root_y + 1) as u16,
@@ -1502,17 +1460,27 @@ impl<'a> PaneGraph<'a> {
                 });
             }
         } else if rh > 1 {
-            let mini = match mascot {
-                MascotKind::Bee => render_mini_bee(
+            let mini = match style {
+                RootStyle::Mascot(MascotKind::Bee) => render_mini_bee(
                     BeeKind::Queen {
                         busy: s.busy,
                         tick: self.i.tick,
                     },
                     palette,
                 ),
-                MascotKind::Octopus => render_mini_octopus(
+                RootStyle::Mascot(MascotKind::Octopus) => render_mini_octopus(
                     OctopusKind::Lead {
                         busy: s.busy,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                RootStyle::Solo(SoloRootIcon::Gemini) => {
+                    render_mini_gemini_logo(s.busy, self.i.tick)
+                }
+                RootStyle::Solo(SoloRootIcon::Claude) => render_mini_octopus(
+                    OctopusKind::Agent {
+                        state: solo_claude_state,
                         tick: self.i.tick,
                     },
                     palette,
@@ -1520,10 +1488,7 @@ impl<'a> PaneGraph<'a> {
             };
             write_sprite_row(grid, pixel_cells, screen_y, 2, root_y + 1, &mini);
             if 2 + MINI_BEE_WIDTH <= grid.cols && root_y + 2 <= grid.rows {
-                let variant = match mascot {
-                    MascotKind::Bee => SpriteVariant::MiniQueen,
-                    MascotKind::Octopus => SpriteVariant::MiniOctopusLead,
-                };
+                let variant = root_mini_variant(style, s.busy, self.i.tick);
                 sprite_placements.push(SpritePlacement {
                     col: 2,
                     row: screen_y + (root_y + 1) as u16,
@@ -2409,74 +2374,18 @@ fn octopus_task_value(agent: &AgentView, title: &str) -> Option<String> {
         .filter(|d| !d.is_empty() && d != title)
 }
 
-enum RootFilter<'a> {
-    All,
-    Exclude(&'a BTreeSet<AgentId>),
-    Only(&'a BTreeSet<AgentId>),
-}
-
-impl RootFilter<'_> {
-    fn allows(&self, id: &AgentId) -> bool {
-        match self {
-            RootFilter::All => true,
-            RootFilter::Exclude(excluded) => !excluded.contains(id),
-            RootFilter::Only(included) => included.contains(id),
-        }
-    }
-}
-
-/// Top-level `Parent::Session` children whose subtrees belong to the Swarm view.
-fn swarm_root_set(tree: &Tree) -> BTreeSet<AgentId> {
-    let mut roots = BTreeSet::new();
-    for agent in tree.agents() {
-        if is_swarm_worker(agent) {
-            if let Some(path) = tree.path_to(&agent.id) {
-                if let Some(top) = path.first() {
-                    roots.insert(top.id.clone());
-                }
-            }
-        }
-    }
-    roots
-}
-
-/// Ancestors of running non-swarm agents rooted outside `swarm_roots`.
-fn session_keep_set(tree: &Tree, swarm_roots: &BTreeSet<AgentId>) -> BTreeSet<AgentId> {
-    let mut keep = BTreeSet::new();
-    for agent in tree.agents() {
-        if agent.state != AgentState::Running {
-            continue;
-        }
-        if let Some(path) = tree.path_to(&agent.id) {
-            if path
-                .first()
-                .is_some_and(|top| !swarm_roots.contains(&top.id))
-            {
-                for ancestor in path {
-                    keep.insert(ancestor.id.clone());
-                }
-            }
-        }
-    }
-    keep
-}
-
-/// All agent IDs to retain in Swarm mode: every running agent and every alive
-/// swarm worker (working, waiting, or unknown), plus all of their ancestors
-/// (which preserves an `Interrupted` parent solely as a passthrough if it still
-/// has an alive descendant).
-fn swarm_keep_set(tree: &Tree, swarm_roots: &BTreeSet<AgentId>) -> BTreeSet<AgentId> {
+/// All agent IDs to retain in Swarm mode: every running agent (both swarm
+/// workers and regular non-swarm subagents) and every alive swarm worker
+/// (working, waiting, or unknown), plus all of their ancestors (which preserves
+/// an `Interrupted` parent solely as a passthrough if it still has an alive
+/// descendant).
+fn swarm_keep_set(tree: &Tree) -> BTreeSet<AgentId> {
     let mut keep = BTreeSet::new();
     for agent in tree.agents() {
         if agent.state == AgentState::Running || is_alive_swarm_worker(agent) {
             if let Some(path) = tree.path_to(&agent.id) {
-                if path
-                    .first()
-                    .is_some_and(|top| swarm_roots.contains(&top.id))
-                {
-                    for ancestor in path {
-                        keep.insert(ancestor.id.clone());
-                    }
+                for ancestor in path {
+                    keep.insert(ancestor.id.clone());
                 }
             }
         }
@@ -2510,7 +2419,6 @@ fn swarm_priority(state: AgentState) -> u8 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn descend<'a>(
     tree: &'a Tree,
     parent: &Parent,
@@ -2518,13 +2426,9 @@ fn descend<'a>(
     column: usize,
     keep: &BTreeSet<AgentId>,
     mascot: Option<MascotKind>,
-    root_filter: RootFilter<'_>,
     out: &mut Vec<Node<'a>>,
 ) {
     for child in tree.children(parent) {
-        if parent_idx.is_none() && !root_filter.allows(&child.id) {
-            continue;
-        }
         let live = child.state == AgentState::Running;
         if !live && !keep.contains(&child.id) {
             continue;
@@ -2553,57 +2457,29 @@ fn descend<'a>(
             column + 1,
             keep,
             mascot,
-            RootFilter::All,
             out,
         );
     }
 }
 
-fn natural_session_root_width(s: &MainSession) -> usize {
-    let title_w = 18;
-    let model_w = 14 + fixed_width(&present_model(s.model.as_deref()));
-    let advisor_w = s
-        .advisor
-        .as_deref()
-        .map(|a| 14 + fixed_width(&present_model(Some(a))))
-        .unwrap_or(0);
-    let effort_w = match s.effort.as_deref() {
-        Some(e) => {
-            let graphic = if effort_graphic(e).is_some() { 6 } else { 0 };
-            14 + graphic + fixed_width(&sanitize(e))
+fn root_mini_variant(style: RootStyle, busy: bool, tick: u64) -> SpriteVariant {
+    match (style, busy) {
+        (RootStyle::Mascot(MascotKind::Bee), _) => SpriteVariant::MiniQueen,
+        (RootStyle::Mascot(MascotKind::Octopus), _) => SpriteVariant::MiniOctopusLead,
+        (RootStyle::Solo(SoloRootIcon::Gemini), _) => SpriteVariant::MiniGeminiLogo,
+        (RootStyle::Solo(SoloRootIcon::Claude), true) if tick % 2 == 0 => {
+            SpriteVariant::MiniOctopusWorking0
         }
-        None => 14 + fixed_width("unknown"),
-    };
-    title_w.max(model_w).max(advisor_w).max(effort_w)
-}
-
-fn split_dual_widths(
-    cols: usize,
-    has_left_nodes: bool,
-    natural_left_width: usize,
-) -> Option<(usize, usize, usize)> {
-    if cols < DUAL_VIEW_MIN_COLS {
-        return None;
+        (RootStyle::Solo(SoloRootIcon::Claude), true) => SpriteVariant::MiniOctopusWorking1,
+        (RootStyle::Solo(SoloRootIcon::Claude), false) => SpriteVariant::MiniOctopusWaiting,
     }
-    let usable = cols - DUAL_DIVIDER_WIDTH;
-    let left_w = if has_left_nodes {
-        ((usable * 2) / 5).max(COMPACT_SESSION_MIN_WIDTH)
-    } else {
-        let max_for_right = usable
-            .saturating_sub(34)
-            .clamp(20, COMPACT_SESSION_MAX_WIDTH);
-        natural_left_width
-            .clamp(COMPACT_SESSION_MIN_WIDTH, COMPACT_SESSION_MAX_WIDTH)
-            .min(max_for_right)
-    };
-    let right_w = usable - left_w;
-    Some((left_w, DUAL_DIVIDER_WIDTH, right_w))
 }
 
-fn natural_mascot_root_width(s: &MainSession, mascot: MascotKind) -> usize {
-    let title_w = match mascot {
-        MascotKind::Bee => 21,
-        MascotKind::Octopus => 16,
+fn natural_root_style_width(s: &MainSession, style: RootStyle) -> usize {
+    let title_w = match style {
+        RootStyle::Mascot(MascotKind::Bee) => 21,
+        RootStyle::Mascot(MascotKind::Octopus) => 16,
+        RootStyle::Solo(_) => 18,
     };
     let prefix_and_borders = 2 + 1 + SPRITE_WIDTH + 2 + 1;
     let model_w =
@@ -2621,160 +2497,6 @@ fn natural_mascot_root_width(s: &MainSession, mascot: MascotKind) -> usize {
         None => prefix_and_borders + VALUE_COLUMN + fixed_width("unknown"),
     };
     title_w.max(model_w).max(advisor_w).max(effort_w)
-}
-
-fn shift_composition_down(comp: &mut Composition, delta: usize) {
-    if delta == 0 {
-        return;
-    }
-    let rows = comp.lines.len();
-    let mut shifted = vec![String::new(); delta];
-    shifted.append(&mut comp.lines);
-    shifted.truncate(rows);
-    comp.lines = shifted;
-    let dy = delta as u16;
-    if let Some(root) = comp.info.root.as_mut() {
-        root.y += dy;
-    }
-    for n in &mut comp.info.nodes {
-        n.area.y += dy;
-        n.arrow.1 += dy;
-    }
-    for h in &mut comp.info.highlights {
-        h.y += dy;
-    }
-    for p in &mut comp.info.pixel_cells {
-        p.y += dy;
-    }
-    for s in &mut comp.info.sprite_placements {
-        s.row += dy;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compose_dual(
-    left: &PaneGraph<'_>,
-    right: &PaneGraph<'_>,
-    left_w: usize,
-    div_w: usize,
-    right_w: usize,
-    height: u16,
-    screen_y: u16,
-    force: Option<Stage>,
-) -> Composition {
-    let left_force = (!left.nodes.is_empty()).then_some(force).flatten();
-    let mut left_comp = left.compose(left_w as u16, height, screen_y, left_force);
-    let mut right_comp = right.compose(right_w as u16, height, screen_y, force);
-
-    let rows = height as usize;
-    let content_len = |lines: &[String]| {
-        lines
-            .iter()
-            .rposition(|l| !l.is_empty())
-            .map(|idx| idx + 1)
-            .unwrap_or(0)
-    };
-    let left_root_y = left_comp
-        .info
-        .root
-        .map(|r| (r.y - screen_y) as usize)
-        .unwrap_or(0);
-    let right_root_y = right_comp
-        .info
-        .root
-        .map(|r| (r.y - screen_y) as usize)
-        .unwrap_or(0);
-    if left_root_y < right_root_y {
-        let delta = right_root_y - left_root_y;
-        if content_len(&left_comp.lines) + delta <= rows {
-            shift_composition_down(&mut left_comp, delta);
-        }
-    } else if right_root_y < left_root_y {
-        let delta = left_root_y - right_root_y;
-        if content_len(&right_comp.lines) + delta <= rows {
-            shift_composition_down(&mut right_comp, delta);
-        }
-    }
-
-    let active_rows = content_len(&left_comp.lines).max(content_len(&right_comp.lines));
-    let mut lines = Vec::with_capacity(rows);
-    let mut highlights = left_comp.info.highlights;
-    let div_x = left_w + 1;
-    let div_color = left.i.theme.color(Role::Dim);
-    for r in 0..rows {
-        if r >= active_rows {
-            lines.push(String::new());
-            continue;
-        }
-        let l_line = left_comp.lines.get(r).map(String::as_str).unwrap_or("");
-        let r_line = right_comp.lines.get(r).map(String::as_str).unwrap_or("");
-        let pad = left_w.saturating_sub(fixed_width(l_line));
-        let mut combined = String::with_capacity(l_line.len() + pad + div_w + r_line.len());
-        combined.push_str(l_line);
-        for _ in 0..pad {
-            combined.push(' ');
-        }
-        combined.push_str(" │");
-        if !r_line.is_empty() {
-            combined.push(' ');
-            combined.push_str(r_line);
-        }
-        lines.push(combined);
-        push_highlight(
-            &mut highlights,
-            screen_y,
-            div_x,
-            r,
-            1,
-            Role::Dim,
-            div_color,
-            false,
-        );
-    }
-
-    let x_offset = (left_w + div_w) as u16;
-    if let Some(root) = right_comp.info.root.as_mut() {
-        root.x += x_offset;
-    }
-    for n in &mut right_comp.info.nodes {
-        n.area.x += x_offset;
-        n.arrow.0 += x_offset;
-    }
-    for h in &mut right_comp.info.highlights {
-        h.x += x_offset;
-    }
-    for p in &mut right_comp.info.pixel_cells {
-        p.x += x_offset;
-    }
-    for s in &mut right_comp.info.sprite_placements {
-        s.col += x_offset;
-    }
-
-    let mut nodes = left_comp.info.nodes;
-    nodes.extend(right_comp.info.nodes);
-    highlights.extend(right_comp.info.highlights);
-
-    let info = GraphInfo {
-        stage: right_comp.info.stage,
-        live_count: left_comp.info.live_count + right_comp.info.live_count,
-        hidden: left_comp.info.hidden + right_comp.info.hidden,
-        hidden_by_width: left_comp.info.hidden_by_width + right_comp.info.hidden_by_width,
-        free_lines: right_comp.info.free_lines,
-        min_column: right_comp.info.min_column,
-        node_height: right_comp.info.node_height,
-        node_width: right_comp.info.node_width,
-        visible_columns: right_comp.info.visible_columns,
-        total_columns: right_comp.info.total_columns,
-        root: right_comp.info.root,
-        nodes,
-        highlights,
-        pixel_cells: right_comp.info.pixel_cells,
-        sprite_placements: right_comp.info.sprite_placements,
-        candidates: right_comp.info.candidates,
-        indicator: left_comp.info.indicator || right_comp.info.indicator,
-    };
-
-    Composition { lines, info }
 }
 
 pub fn state_text(state: AgentState) -> &'static str {
