@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod discovery;
 pub mod headless;
 pub mod nodes;
+pub mod nodes_antigravity;
 pub mod observer;
 pub mod polling;
 pub mod reader;

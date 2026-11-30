@@ -10,17 +10,39 @@ Descobre qual sessão do Claude Code observar, lê os transcripts dessa sessão 
 
 O sistema SHALL resolver, na inicialização, exatamente um transcript de sessão para observar, a partir de — em ordem de precedência — um caminho de arquivo explícito, um identificador de sessão explícito, um diretório de projeto explícito, ou o diretório de trabalho corrente.
 
-Ao resolver pelo diretório de trabalho ou por um diretório de projeto, o sistema SHALL aplicar a mesma convenção de nomes que o Claude Code usa para derivar o diretório do projeto a partir do caminho, e SHALL escolher a sessão modificada mais recentemente.
+O sistema SHALL suportar duas fontes de sessão: **Claude Code** (raiz padrão `~/.claude`) e **Antigravity CLI** (`agy`, raiz padrão `~/.gemini/antigravity-cli`), com seleção controlável por `--source auto|claude|antigravity` e padrão `auto`.
+
+Ao resolver pelo diretório de trabalho ou por um diretório de projeto:
+- para Claude Code, o sistema SHALL aplicar a mesma convenção de nomes que o Claude Code usa para derivar o diretório do projeto a partir do caminho, escolhendo a sessão modificada mais recentemente;
+- para Antigravity CLI, o sistema SHALL localizar as sessões associadas ao diretório do projeto a partir de `history.jsonl` e `brain/<id>/.system_generated/logs/transcript.jsonl` (incluindo conversas de primeiro turno cujo registro em `history.jsonl` ainda não traz `conversationId`), escolhendo a sessão cujo transcript foi modificado mais recentemente;
+- no modo `auto`, quando ambas as fontes tiverem sessões para o projeto, o sistema SHALL escolher a sessão modificada mais recentemente entre as duas fontes.
+
+Ao resolver por arquivo explícito (`--file`), o sistema SHALL identificar o formato do transcript (Claude Code ou Antigravity CLI) sem exigir `--source`.
 
 #### Scenario: Resolve pelo diretório corrente
 
 - **WHEN** o usuário inicia o observador sem argumentos, dentro de um diretório que tem sessões gravadas
 - **THEN** o observador passa a acompanhar a sessão desse projeto com a modificação mais recente e exibe qual sessão escolheu
 
+#### Scenario: Modo auto escolhe a sessão mais recente entre Claude Code e Antigravity
+
+- **WHEN** o usuário inicia o observador sem `--source` (ou com `--source auto`) num diretório que tem tanto sessões do Claude Code quanto do Antigravity CLI
+- **THEN** o observador acompanha a sessão com o transcript modificado mais recentemente entre as duas fontes
+
+#### Scenario: Seleção explícita de fonte
+
+- **WHEN** o usuário informa `--source antigravity` (ou `--source claude`) num diretório que tem sessões das duas fontes
+- **THEN** o observador considera apenas a fonte pedida e nunca cai para a outra fonte
+
+#### Scenario: Primeira conversa do Antigravity sem conversationId no history
+
+- **WHEN** uma conversa nova do Antigravity CLI tem apenas um turno e a linha correspondente em `history.jsonl` traz `workspace`, `display` e `timestamp` sem `conversationId`
+- **THEN** o observador correlaciona essa entrada ao transcript correspondente sob `brain/` pelo instante de criação e texto inicial do primeiro passo, e passa a acompanhá-la normalmente
+
 #### Scenario: Identificador de sessão explícito
 
 - **WHEN** o usuário informa um identificador de sessão
-- **THEN** o observador acompanha exatamente essa sessão, mesmo que não seja a mais recente nem a do diretório corrente
+- **THEN** o observador acompanha exatamente essa sessão — no Claude Code ou no Antigravity CLI, conforme a fonte ativa — mesmo que não seja a mais recente nem a do diretório corrente
 
 #### Scenario: Nenhuma sessão encontrada
 
@@ -66,9 +88,14 @@ Ao iniciar sobre uma sessão já em andamento ou já encerrada, o sistema SHALL 
 
 ### Requirement: Tradução para um vocabulário de eventos estável
 
-O sistema SHALL traduzir cada linha reconhecida do transcript num evento de um vocabulário próprio, que no mínimo cobre: início de sessão, prompt do usuário, turno do assistente, início de uso de ferramenta, resultado de ferramenta, início de sub-agente, fim de sub-agente, e fim de turno.
+O sistema SHALL traduzir cada linha reconhecida do transcript — seja no formato do Claude Code ou no formato JSONL do Antigravity CLI — num evento de um vocabulário próprio, que no mínimo cobre: início de sessão, prompt do usuário, turno do assistente, início de uso de ferramenta, resultado de ferramenta, início de sub-agente, fim de sub-agente, e fim de turno.
 
 Nenhum consumidor do fluxo de eventos SHALL depender da forma bruta das linhas do transcript.
+
+No formato do Antigravity CLI:
+- uma linha `PLANNER_RESPONSE` com múltiplas entradas em `tool_calls` SHALL emitir um evento por chamada sem multiplicar a contagem de tokens daquele passo;
+- uma linha `PLANNER_RESPONSE` com `status` concluído e sem `tool_calls` SHALL encerrar o turno;
+- campos que o transcript do Antigravity CLI não fornece (como `advisor`, `gitBranch` e versão, ou `effort` quando o identificador do modelo não traz sufixo explícito de nível) SHALL permanecer marcados como ausentes e nunca ser inventados.
 
 #### Scenario: Linha de tipo desconhecido
 
@@ -85,15 +112,29 @@ Nenhum consumidor do fluxo de eventos SHALL depender da forma bruta das linhas d
 - **WHEN** um evento reconhecido não traz um campo opcional (por exemplo o nível de esforço ou o modelo advisor)
 - **THEN** o evento é emitido com esse dado marcado como ausente, e nunca com um valor inventado
 
+#### Scenario: Passo do Antigravity com múltiplas ferramentas não multiplica tokens
+
+- **WHEN** um transcript do Antigravity CLI contém uma linha `PLANNER_RESPONSE` com três entradas em `tool_calls` e contadores de tokens
+- **THEN** os três usos de ferramenta são emitidos e os tokens desse `step_index` são somados uma única vez
+
+#### Scenario: Fim de turno no Antigravity
+
+- **WHEN** um transcript do Antigravity CLI recebe `USER_INPUT`, seguido de passos com `tool_calls` e por fim um `PLANNER_RESPONSE` com `status: "DONE"` e sem `tool_calls`
+- **THEN** a sessão fica ocupada durante os passos intermediários e passa a ociosa ao observar o `PLANNER_RESPONSE` final sem `tool_calls`
+
 ### Requirement: Sub-agentes como nós observáveis
 
-O sistema SHALL detectar os sub-agentes da sessão observada a partir dos transcripts de sub-agente e dos metadados que os acompanham, e SHALL expor para cada um: identificador, tipo do agente, descrição da tarefa, modelo, profundidade, identificador do agente que o disparou, instante de início, estado e volume de atividade observada.
+O sistema SHALL detectar os sub-agentes da sessão observada — no Claude Code a partir dos transcripts de sub-agente e dos metadados que os acompanham, e no Antigravity CLI a partir das chamadas `invoke_subagent` e dos transcripts irmãos sob `brain/<id>/.system_generated/logs/transcript.jsonl` — e SHALL expor para cada um: identificador, tipo do agente, descrição da tarefa, modelo, profundidade, identificador do agente que o disparou, instante de início, estado e volume de atividade observada.
 
-O estado de um sub-agente SHALL ser um de quatro valores: **em execução**, **concluído**, **interrompido** (quando os metadados indicam interrupção pelo usuário) e **desconhecido**.
+O estado de um sub-agente SHALL ser um de quatro valores: **em execução**, **concluído**, **interrompido** (quando os metadados ou sinais do pai indicam interrupção pelo usuário) e **desconhecido**.
 
-Os metadados do Claude Code só registram a conclusão **depois** que o agente termina: enquanto ele roda, o campo de conclusão não existe. Portanto a ausência desse campo SHALL ser lida como agente **em execução**, e não como estado indeterminado.
+No Claude Code, os metadados só registram a conclusão **depois** que o agente termina: enquanto ele roda, o campo de conclusão não existe, portanto a ausência desse campo SHALL ser lida como agente **em execução**, e não como estado indeterminado. O sinal de vida SHALL ser o mais recente entre o instante da última escrita no transcript dele e o instante da última escrita nos metadados dele.
 
-O **sinal de vida** de um sub-agente SHALL ser o mais recente entre o instante da última escrita no transcript dele e o instante da última escrita nos metadados dele. A reescrita dos metadados é, em si, sinal de vida: o Claude Code reescreve os metadados sem o campo de conclusão quando retoma um agente, antes de ele voltar a escrever no transcript.
+No Antigravity CLI, o estado de cada sub-agente SHALL ser derivado do estado de turno do próprio transcript dele, dos sinais de cancelamento/encerramento explícito (`manage_subagents` com `kill`/`kill_all` ou passo cancelado) e da data de modificação do transcript:
+- sub-agente com turno encerrado (`PLANNER_RESPONSE` concluído sem `tool_calls`, sem novo estímulo posterior) SHALL aparecer como **concluído**;
+- sub-agente com turno aberto e sinal de vida dentro do intervalo de obsolescência SHALL aparecer como **em execução**;
+- sub-agente retomado (por exemplo após `send_message` abrir novo passo no transcript dele) SHALL voltar a **em execução**;
+- sub-agente interrompido SHALL aparecer como **interrompido**.
 
 Um agente sem registro de conclusão cujo sinal de vida é mais antigo que o **intervalo de obsolescência** SHALL passar a **desconhecido**, para que um agente que morreu sem registrar o fim não permaneça indefinidamente como ativo. O intervalo de obsolescência SHALL ser configurável e SHALL ter como padrão cinco minutos.
 
@@ -123,19 +164,24 @@ Sub-agentes que surgirem durante a observação SHALL aparecer sem reinício do 
 - **WHEN** um sub-agente dispara outro sub-agente
 - **THEN** o novo agente é exposto com profundidade maior e com o identificador do agente que o disparou, não o da sessão principal
 
+#### Scenario: Sub-agente do Antigravity com aninhamento e retomada
+
+- **WHEN** uma sessão do Antigravity CLI dispara um sub-agente via `invoke_subagent`, este conclui seu turno e depois recebe uma nova mensagem que reabre seu transcript
+- **THEN** o sub-agente passa de "em execução" para "concluído" ao fechar o turno e volta a "em execução" ao ser retomado, mantendo o parentesco real na árvore
+
 #### Scenario: Interrompido pelo usuário
 
-- **WHEN** os metadados do sub-agente indicam que ele foi interrompido
+- **WHEN** os metadados do sub-agente (ou a chamada `manage_subagents` de `kill`/`kill_all` no Antigravity CLI) indicam que ele foi interrompido
 - **THEN** o estado exposto é "interrompido", distinto de "concluído"
 
 #### Scenario: Agente ainda rodando
 
-- **WHEN** os metadados do sub-agente não registram conclusão e o sinal de vida dele (a escrita mais recente entre transcript e metadados) está dentro do intervalo de obsolescência
+- **WHEN** o sub-agente não tem registro de conclusão e seu sinal de vida está dentro do intervalo de obsolescência
 - **THEN** o estado exposto é "em execução", e o agente é contado como ativo
 
 #### Scenario: Agente sem sinal de vida
 
-- **WHEN** os metadados do sub-agente não registram conclusão e nem o transcript nem os metadados dele recebem escrita há mais que o intervalo de obsolescência
+- **WHEN** o sub-agente não tem registro de conclusão e seu sinal de vida é mais antigo que o intervalo de obsolescência
 - **THEN** o estado exposto é "desconhecido", e o agente não é contado como em execução
 
 #### Scenario: Agente retomado
@@ -197,7 +243,7 @@ O sistema SHALL NOT apresentar como progresso qualquer número que o Claude Code
 
 ### Requirement: Observação sem efeito colateral
 
-O sistema SHALL abrir todos os arquivos de sessão somente para leitura, SHALL NOT criar, alterar, mover ou remover qualquer arquivo sob o diretório de dados do Claude Code, e SHALL NOT realizar qualquer acesso de rede.
+O sistema SHALL abrir todos os arquivos de sessão somente para leitura, SHALL NOT criar, alterar, mover ou remover qualquer arquivo sob o diretório de dados do Claude Code nem sob o diretório de dados do Antigravity CLI (incluindo nunca criar arquivos `-wal`/`-shm` de bancos SQLite), e SHALL NOT realizar qualquer acesso de rede.
 
 #### Scenario: Diretório de dados intacto
 
@@ -208,3 +254,8 @@ O sistema SHALL abrir todos os arquivos de sessão somente para leitura, SHALL N
 
 - **WHEN** o transcript alvo não pode ser lido por falta de permissão
 - **THEN** o observador relata o erro de forma legível e encerra com código de saída diferente de zero, sem tentar alterar permissões
+
+#### Scenario: Nenhuma escrita sob o diretório do Antigravity CLI
+
+- **WHEN** o observador acompanha uma cópia estática de um diretório do Antigravity CLI contendo `history.jsonl`, `brain/` e `conversation_summaries.db`
+- **THEN** ao final da observação a árvore de arquivos, seus tamanhos e suas datas de modificação permanecem idênticos, sem criação de arquivos auxiliares

@@ -94,13 +94,16 @@ const ROOT_KEYS: [&str; 3] = ["theme", "themes", "frame_rate"];
 /// Each theme color key, in English, and where it lands in the [`Theme`].
 type Field = fn(&mut Theme) -> &mut Color;
 
-const COLORS: [(&str, Field); 16] = [
+const COLORS: [(&str, Field); 19] = [
     ("text", |t| &mut t.text),
     ("background", |t| &mut t.background),
     ("border", |t| &mut t.border),
     ("opus", |t| &mut t.opus),
     ("sonnet", |t| &mut t.sonnet),
     ("haiku", |t| &mut t.haiku),
+    ("gemini_pro", |t| &mut t.gemini_pro),
+    ("gemini_flash", |t| &mut t.gemini_flash),
+    ("gemini", |t| &mut t.gemini),
     ("unknown", |t| &mut t.unknown),
     ("running", |t| &mut t.running),
     ("done", |t| &mut t.done),

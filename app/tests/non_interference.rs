@@ -313,25 +313,43 @@ fn non_interference_data_directory_intact_in_all_fixtures() {
     assert!(names.len() >= 10, "{names:?}");
     for name in names {
         let tmp = TempDir::new();
-        let root = tmp.path().join("claude");
+        let root = tmp.path().join("data");
         copy_dir(&fixture(&name), &root);
         let before = capture(&root);
         assert!(!before.is_empty(), "{name}");
 
-        let request = Request {
-            current_dir: tmp.path().to_path_buf(),
-            ..Request::default()
+        let chosen = if name.starts_with("agy_") {
+            // Find the first conversation directory under `brain/`.
+            let first_id = fs::read_dir(root.join("brain"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .min()
+                .unwrap_or_else(|| panic!("{name}: no conversation under brain/"));
+            app::discovery::resolve_antigravity(
+                &root,
+                &Request {
+                    session: Some(first_id),
+                    current_dir: tmp.path().to_path_buf(),
+                    ..Request::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+        } else {
+            resolve(
+                &root,
+                &Request {
+                    session: Some(SESSION.into()),
+                    current_dir: tmp.path().to_path_buf(),
+                    ..Request::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
         };
-        let chosen = resolve(
-            &root,
-            &Request {
-                session: Some(SESSION.into()),
-                ..request
-            },
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let (mut poller, mut observer) = Observer::start(
-            &chosen.path,
+
+        let (mut poller, mut observer) = Observer::start_for_session(
+            &chosen,
             Duration::from_millis(10),
             STALENESS_INTERVAL,
             DEFAULT_LOG_CAP,

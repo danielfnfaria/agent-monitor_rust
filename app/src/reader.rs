@@ -5,7 +5,8 @@
 //! tail without `\n` until it completes. Detects a shrunk or replaced file
 //! (identity `dev` + `inode`) and starts over from zero.
 
-use crate::translation::Translator;
+use crate::translation::FormatTranslator;
+use crate::translation::antigravity::AntigravitySignal;
 use domain::Event;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub struct Round {
     /// New events, each delivered exactly once.
     pub events: Vec<Event>,
+    /// Side-channel Antigravity signals (empty for Claude Code transcripts).
+    pub signals: Vec<AntigravitySignal>,
     /// The file shrank or was replaced: the read started over from zero and
     /// `events` is the complete reconstruction. Whoever accumulates state must discard it.
     pub restarted: bool,
@@ -37,17 +40,21 @@ pub struct IncrementalReader {
     retained: Vec<u8>,
     /// `(dev, inode)` of the file read in the previous round.
     identity: Option<(u64, u64)>,
-    translator: Translator,
+    translator: FormatTranslator,
 }
 
 impl IncrementalReader {
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::with_translator(path, FormatTranslator::claude())
+    }
+
+    pub fn with_translator(path: impl Into<PathBuf>, translator: FormatTranslator) -> Self {
         Self {
             path: path.into(),
             offset: 0,
             retained: Vec::new(),
             identity: None,
-            translator: Translator::new(),
+            translator,
         }
     }
 
@@ -60,11 +67,11 @@ impl IncrementalReader {
     }
 
     pub fn unrecognized(&self) -> u64 {
-        self.translator.unrecognized
+        self.translator.unrecognized()
     }
 
     pub fn malformed(&self) -> u64 {
-        self.translator.malformed
+        self.translator.malformed()
     }
 
     /// Reads what was appended since the previous round. The first call
@@ -78,8 +85,8 @@ impl IncrementalReader {
         if let (Some(identity), Ok(m)) = (self.identity, std::fs::metadata(&self.path)) {
             if (m.dev(), m.ino()) == identity && m.len() == self.offset {
                 return Ok(Round {
-                    unrecognized: self.translator.unrecognized,
-                    malformed: self.translator.malformed,
+                    unrecognized: self.translator.unrecognized(),
+                    malformed: self.translator.malformed(),
                     ..Round::default()
                 });
             }
@@ -94,7 +101,7 @@ impl IncrementalReader {
         if restarted {
             self.offset = 0;
             self.retained.clear();
-            self.translator = Translator::new();
+            self.translator = self.translator.fresh_same_kind();
         }
         self.identity = Some(identity);
 
@@ -107,13 +114,16 @@ impl IncrementalReader {
         buffer.extend_from_slice(&fresh);
 
         let mut events = Vec::new();
+        let mut signals = Vec::new();
         let mut start = 0;
         while let Some(pos) = buffer[start..].iter().position(|&b| b == b'\n') {
             let end = start + pos;
             let line = String::from_utf8_lossy(&buffer[start..end]);
             let line = line.trim_end_matches('\r');
             if !line.trim().is_empty() {
-                events.extend(self.translator.feed(line));
+                let (evs, sigs) = self.translator.feed(line);
+                events.extend(evs);
+                signals.extend(sigs);
             }
             start = end + 1;
         }
@@ -121,9 +131,10 @@ impl IncrementalReader {
 
         Ok(Round {
             events,
+            signals,
             restarted,
-            unrecognized: self.translator.unrecognized,
-            malformed: self.translator.malformed,
+            unrecognized: self.translator.unrecognized(),
+            malformed: self.translator.malformed(),
         })
     }
 }

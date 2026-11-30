@@ -136,6 +136,9 @@ border = "dark gray"
 opus = "#ff0000"
 sonnet = "#00ff00"
 haiku = "#0000ff"
+gemini_pro = "#aa00aa"
+gemini_flash = "#aaaa00"
+gemini = "#00aaaa"
 unknown = "gray"
 running = "yellow"
 done = "green"
@@ -161,6 +164,9 @@ fn complete_theme_uses_exactly_the_declared_colors() {
             opus: Color::Rgb(255, 0, 0),
             sonnet: Color::Rgb(0, 255, 0),
             haiku: Color::Rgb(0, 0, 255),
+            gemini_pro: Color::Rgb(0xaa, 0x00, 0xaa),
+            gemini_flash: Color::Rgb(0xaa, 0xaa, 0x00),
+            gemini: Color::Rgb(0x00, 0xaa, 0xaa),
             unknown: Color::Gray,
             running: Color::Yellow,
             done: Color::Green,

@@ -1,13 +1,77 @@
 //! Anti-corruption layer (D9): raw transcript line -> `Event`.
 //!
-//! The only place that knows Claude Code's internal format and `serde_json`.
+//! The only place that knows transcript internal formats and `serde_json`.
 //! Unknown line types, malformed JSON and truncated lines **are not errors**:
 //! they are expected input, and become a counter.
 
+pub mod antigravity;
+
 use crate::summary::summarize;
+use crate::translation::antigravity::{
+    AntigravityContext, AntigravitySignal, AntigravityTranslator,
+};
 use chrono::{DateTime, Utc};
-use domain::{Event, MessageId, SessionColor, SessionId, Tokens, ToolUseId};
+use domain::{Event, MessageId, SessionColor, SessionId, SessionPlatform, Tokens, ToolUseId};
 use serde_json::Value;
+
+/// Which session transcript format is being read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    #[default]
+    Claude,
+    Antigravity,
+}
+
+/// Format-dispatched stateful translator used by [`crate::reader::IncrementalReader`].
+#[derive(Debug)]
+pub enum FormatTranslator {
+    Claude(Translator),
+    Antigravity(AntigravityTranslator),
+}
+
+impl FormatTranslator {
+    pub fn claude() -> Self {
+        Self::Claude(Translator::new())
+    }
+
+    pub fn antigravity(context: AntigravityContext) -> Self {
+        Self::Antigravity(AntigravityTranslator::new(context))
+    }
+
+    pub fn fresh_same_kind(&self) -> Self {
+        match self {
+            Self::Claude(_) => Self::Claude(Translator::new()),
+            Self::Antigravity(t) => Self::Antigravity(AntigravityTranslator::new(
+                // Recreate with the same session context on file restart.
+                t.context_clone(),
+            )),
+        }
+    }
+
+    pub fn unrecognized(&self) -> u64 {
+        match self {
+            Self::Claude(t) => t.unrecognized,
+            Self::Antigravity(t) => t.unrecognized,
+        }
+    }
+
+    pub fn malformed(&self) -> u64 {
+        match self {
+            Self::Claude(t) => t.malformed,
+            Self::Antigravity(t) => t.malformed,
+        }
+    }
+
+    pub fn feed(&mut self, line: &str) -> (Vec<Event>, Vec<AntigravitySignal>) {
+        match self {
+            Self::Claude(t) => (t.feed(line), Vec::new()),
+            Self::Antigravity(t) => {
+                let out = t.feed(line);
+                (out.events, out.signals)
+            }
+        }
+    }
+}
 
 /// Result of translating one line. No variant is an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +187,7 @@ fn session_start(value: &Value) -> Option<Event> {
         directory: optional_text(value, "cwd"),
         git_branch: optional_text(value, "gitBranch"),
         version: optional_text(value, "version"),
+        platform: Some(SessionPlatform::ClaudeCode),
     })
 }
 
@@ -430,6 +495,7 @@ mod tests {
                 directory: Some("/x".into()),
                 git_branch: Some("main".into()),
                 version: None,
+                platform: Some(SessionPlatform::ClaudeCode),
             }
         );
         assert_eq!(events.len(), 2);

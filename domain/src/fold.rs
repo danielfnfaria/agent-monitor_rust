@@ -8,7 +8,7 @@
 //! summing them again would duplicate tokens, log and activity.
 
 use crate::agent::{AgentNode, Origin};
-use crate::event::{Event, SessionColor, Tokens};
+use crate::event::{Event, SessionColor, SessionPlatform, Tokens};
 use crate::ids::{AgentId, MessageId, SessionId, ToolUseId};
 use crate::log::{DEFAULT_CAP, Log, LogKind};
 use crate::session::{Turn, session_busy};
@@ -22,6 +22,7 @@ pub struct SessionState {
     directory: Option<String>,
     git_branch: Option<String>,
     version: Option<String>,
+    platform: Option<SessionPlatform>,
     model: Option<String>,
     effort: Option<String>,
     advisor: Option<String>,
@@ -52,6 +53,7 @@ impl SessionState {
             directory: None,
             git_branch: None,
             version: None,
+            platform: None,
             model: None,
             effort: None,
             advisor: None,
@@ -75,9 +77,13 @@ impl SessionState {
     pub fn git_branch(&self) -> Option<&str> {
         self.git_branch.as_deref()
     }
-    /// Claude Code version, when the transcript records it.
+    /// Tool version, when the transcript records it.
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
+    }
+    /// Platform that produced the observed session, when known.
+    pub fn platform(&self) -> Option<SessionPlatform> {
+        self.platform
     }
     /// Model of the main session's most recent turn.
     pub fn model(&self) -> Option<&str> {
@@ -144,6 +150,7 @@ impl SessionState {
                 self.directory = None;
                 self.git_branch = None;
                 self.version = None;
+                self.platform = None;
                 self.model = None;
                 self.effort = None;
                 self.advisor = None;
@@ -177,6 +184,7 @@ impl SessionState {
                 directory,
                 git_branch,
                 version,
+                platform,
                 ..
             } => {
                 if main {
@@ -184,6 +192,7 @@ impl SessionState {
                     self.directory = directory.clone();
                     self.git_branch = git_branch.clone();
                     self.version = version.clone();
+                    self.platform = *platform;
                 }
             }
             Event::UserPrompt { timestamp, summary } => {
@@ -406,6 +415,7 @@ mod tests {
             directory: None,
             git_branch: None,
             version: None,
+            platform: Some(SessionPlatform::ClaudeCode),
         }
     }
 
@@ -497,5 +507,25 @@ mod tests {
         e.apply(&Origin::Main, &start("s1"));
         e.apply(&Origin::Main, &color("s1", "blue"));
         assert!(!e.turn().open());
+    }
+
+    #[test]
+    fn platform_is_set_by_main_and_cleared_on_discard() {
+        let mut e = SessionState::default();
+        assert_eq!(e.platform(), None);
+        let agy = Event::SessionStart {
+            timestamp: t(0),
+            session: SessionId::new("s1"),
+            directory: Some("/proj".into()),
+            git_branch: None,
+            version: None,
+            platform: Some(SessionPlatform::Antigravity),
+        };
+        e.apply(&Origin::Subagent(AgentId::new("a1")), &agy);
+        assert_eq!(e.platform(), None, "subagent does not set session platform");
+        e.apply(&Origin::Main, &agy);
+        assert_eq!(e.platform(), Some(SessionPlatform::Antigravity));
+        e.discard_origin(&Origin::Main);
+        assert_eq!(e.platform(), None);
     }
 }

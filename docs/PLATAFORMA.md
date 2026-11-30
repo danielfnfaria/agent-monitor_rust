@@ -2,7 +2,8 @@
 
 Everything here was **verified on disk** on a machine running Claude Code **2.1.329**, not
 deduced from the documentation. Where measurement and documentation diverged, the
-measurement wins — and the point is marked.
+measurement wins — and the point is marked. (For Antigravity CLI `agy`, see
+[PLATAFORMA_ANTIGRAVITY.md](PLATAFORMA_ANTIGRAVITY.md).)
 
 > ⚠️ **None of this is a contract.** The official documentation says, in so many words,
 > that the transcript format is internal and changes between versions. That is why the

@@ -12,6 +12,9 @@ pub enum Family {
     Opus,
     Sonnet,
     Haiku,
+    GeminiPro,
+    GeminiFlash,
+    Gemini,
     Unknown,
 }
 
@@ -28,6 +31,14 @@ impl Family {
             Self::Sonnet
         } else if m.contains("haiku") {
             Self::Haiku
+        } else if m.contains("gemini") {
+            if m.contains("pro") || m.contains("neon") || m.contains("ultra") {
+                Self::GeminiPro
+            } else if m.contains("flash") || m.contains("hydrogen") || m.contains("lite") {
+                Self::GeminiFlash
+            } else {
+                Self::Gemini
+            }
         } else {
             Self::Unknown
         }
@@ -64,6 +75,9 @@ pub struct Theme {
     pub opus: Color,
     pub sonnet: Color,
     pub haiku: Color,
+    pub gemini_pro: Color,
+    pub gemini_flash: Color,
+    pub gemini: Color,
     pub unknown: Color,
     pub running: Color,
     pub arrow: Color,
@@ -87,6 +101,9 @@ impl Theme {
             Role::Family(Family::Opus) => self.opus,
             Role::Family(Family::Sonnet) => self.sonnet,
             Role::Family(Family::Haiku) => self.haiku,
+            Role::Family(Family::GeminiPro) => self.gemini_pro,
+            Role::Family(Family::GeminiFlash) => self.gemini_flash,
+            Role::Family(Family::Gemini) => self.gemini,
             Role::Family(Family::Unknown) => self.unknown,
             Role::Running => self.running,
             Role::Arrow => self.arrow,
@@ -117,6 +134,9 @@ impl Default for Theme {
             opus: Color::Magenta,
             sonnet: Color::Yellow,
             haiku: Color::Blue,
+            gemini_pro: Color::Magenta,
+            gemini_flash: Color::Yellow,
+            gemini: Color::Blue,
             unknown: Color::Cyan,
             running: Color::LightBlue,
             arrow: Color::DarkGray,

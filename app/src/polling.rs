@@ -1,6 +1,7 @@
 //! History load and polling loop (5.3, 5.4; D7: no `notify`).
 
 use crate::reader::{IncrementalReader, Round};
+use crate::translation::FormatTranslator;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -21,7 +22,15 @@ impl Poller {
     /// Loads the whole history and only then returns the poller, ready for
     /// follow-up. The returned round is the initial state.
     pub fn start(path: impl Into<PathBuf>, interval: Duration) -> io::Result<(Self, Round)> {
-        let mut reader = IncrementalReader::new(path);
+        Self::start_with_translator(path, interval, FormatTranslator::claude())
+    }
+
+    pub fn start_with_translator(
+        path: impl Into<PathBuf>,
+        interval: Duration,
+        translator: FormatTranslator,
+    ) -> io::Result<(Self, Round)> {
+        let mut reader = IncrementalReader::with_translator(path, translator);
         let history = reader.read_new()?;
         Ok((Self { reader, interval }, history))
     }

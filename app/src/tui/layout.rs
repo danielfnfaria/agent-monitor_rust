@@ -17,7 +17,9 @@ use super::theme::{self, Family, Role, Theme};
 use crate::observer::Observer;
 use crate::summary::split_omitted;
 use chrono::{DateTime, Utc};
-use domain::{AgentView, Counts, LogEntry, LogKind, Origin, SessionColor, Tokens, Tree};
+use domain::{
+    AgentView, Counts, LogEntry, LogKind, Origin, SessionColor, SessionPlatform, Tokens, Tree,
+};
 use ratatui::style::Color;
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
@@ -72,8 +74,10 @@ pub struct MainSession {
     pub id: Option<String>,
     pub directory: Option<String>,
     pub git_branch: Option<String>,
-    /// Claude Code version; only shows up when the transcript records it.
+    /// Tool version; only shows up when the transcript records it.
     pub version: Option<String>,
+    /// Platform that produced the observed session, when known.
+    pub platform: Option<SessionPlatform>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub advisor: Option<String>,
@@ -187,6 +191,7 @@ impl Snapshot {
                 directory: state.directory().map(str::to_owned),
                 git_branch: state.git_branch().map(str::to_owned),
                 version: state.version().map(str::to_owned),
+                platform: state.platform(),
                 model: state.model().map(str::to_owned),
                 effort: state.effort().map(str::to_owned),
                 advisor: state.advisor().map(str::to_owned),
@@ -230,26 +235,49 @@ pub fn indicator(tick: u64, busy: bool) -> char {
     }
 }
 
-/// Model name for display: `claude-opus-5` becomes `opus-5` and
-/// `claude-sonnet-5-5` becomes `sonnet-5.5`. Only matches `claude-<family>-<N>` or
-/// `claude-<family>-<N>-<M>` with N and M of one or two digits; any other
-/// name (including one with a date at the end, which is not a version) comes back **whole**, so
+/// Model name for display:
+/// - `claude-opus-5` becomes `opus-5`, `claude-sonnet-5-5` becomes `sonnet-5.5`
+/// - `gemini-4-neon-high` becomes `gem-4-neon`, `gemini-4-hydrogen-tiered-high`
+///   becomes `gem-4-hydrogen`, `gemini-2.5-pro` becomes `gem-2.5-pro`
+///
+/// Only matches known version + variant shapes; any other name (including one
+/// with a date at the end, which is not a version) comes back **whole**, so
 /// nothing looks like a known model without being one. The state keeps the full name.
 pub fn abbreviate_model(name: &str) -> String {
-    let Some(rest) = name.strip_prefix("claude-") else {
-        return name.to_owned();
-    };
-    let mut parts = rest.split('-');
-    let family = parts.next().unwrap_or("");
-    let version: Vec<&str> = parts.collect();
-    let number = |p: &str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
-    if !["opus", "sonnet", "haiku"].contains(&family)
-        || !(1..=2).contains(&version.len())
-        || !version.iter().all(|p| number(p))
-    {
+    let short_num = |p: &str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix("claude-") {
+        let mut parts = rest.split('-');
+        let family = parts.next().unwrap_or("");
+        let version: Vec<&str> = parts.collect();
+        if ["opus", "sonnet", "haiku"].contains(&family)
+            && (1..=2).contains(&version.len())
+            && version.iter().all(|p| short_num(p))
+        {
+            return format!("{family}-{}", version.join("."));
+        }
         return name.to_owned();
     }
-    format!("{family}-{}", version.join("."))
+    if let Some(rest) = name.strip_prefix("gemini-") {
+        if let Some((ver, after_ver)) = rest.split_once('-') {
+            let valid_ver = ver.split('.').count() <= 2 && ver.split('.').all(short_num);
+            if valid_ver {
+                let mut variant = after_ver;
+                for suffix in ["-xhigh", "-high", "-medium", "-low", "-max"] {
+                    if let Some(stripped) = variant.strip_suffix(suffix) {
+                        variant = stripped;
+                        break;
+                    }
+                }
+                if let Some(stripped) = variant.strip_suffix("-tiered") {
+                    variant = stripped;
+                }
+                if ["pro", "flash", "flash-lite", "ultra", "neon", "hydrogen"].contains(&variant) {
+                    return format!("gem-{ver}-{variant}");
+                }
+            }
+        }
+    }
+    name.to_owned()
 }
 
 /// Family name in the legend (text equivalent to the color, finding 16).
@@ -258,12 +286,15 @@ fn family_name(f: Family) -> &'static str {
         Family::Opus => "opus",
         Family::Sonnet => "sonnet",
         Family::Haiku => "haiku",
+        Family::GeminiPro => "gemini-pro",
+        Family::GeminiFlash => "gemini-flash",
+        Family::Gemini => "gemini",
         Family::Unknown => "unknown",
     }
 }
 
 /// One entry per **present** family (agents of the tree and the session's
-/// model), in the fixed order opus, sonnet, haiku, unknown.
+/// model), in fixed order.
 fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
     let mut present: Vec<Family> = i
         .tree
@@ -276,7 +307,15 @@ fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
                 .map(|m| Family::from_model(Some(m))),
         )
         .collect();
-    let order = [Family::Opus, Family::Sonnet, Family::Haiku, Family::Unknown];
+    let order = [
+        Family::Opus,
+        Family::Sonnet,
+        Family::Haiku,
+        Family::GeminiPro,
+        Family::GeminiFlash,
+        Family::Gemini,
+        Family::Unknown,
+    ];
     present.sort_by_key(|f| order.iter().position(|o| o == f));
     present.dedup();
     let mut l = LineBuilder::new();
@@ -294,17 +333,10 @@ fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
     l.up_to_with_segments(cols)
 }
 
-/// Title bar: `session <8 characters>  cwd …  branch …  Claude Code <version>`
+/// Title bar: `session <8 characters>  cwd …  branch …  <platform> [<version>]`
 /// and, at the end, the observer's CPU indicator (10.2). Missing cwd and branch
-/// show up as unknown; a missing version is omitted.
-///
-/// The `cwd` is the session's identity and is never abbreviated in the middle. When the bar
-/// does not fit, the Claude Code version drops first, then the `branch`; if the `cwd`
-/// still does not fit, it loses its beginning (`…/self/projects/opencow`), preserving the
-/// end, which is the informative part. A field whose value does not fit loses its label
-/// with it (a stray `cwd` label is never left). The `cpu` is the last to drop, after the
-/// version, the `branch`, the `cwd` and the session: the spec (10.2) requires it to be continuous and
-/// it only disappears if not even alone it fits.
+/// show up as unknown; for Claude Code a missing version is omitted, while
+/// Antigravity always shows its platform label.
 fn title_line(i: &Snapshot, cols: usize) -> String {
     let s = &i.session;
     let short_id: String =
@@ -312,7 +344,12 @@ fn title_line(i: &Snapshot, cols: usize) -> String {
             .map(|id| id.chars().take(8).collect())
             .unwrap_or_else(|| "unknown".to_owned());
     let cwd = or_unknown(&s.directory);
-    let version = s.version.as_deref();
+    let source_badge: Option<String> = match (s.platform, s.version.as_deref()) {
+        (Some(SessionPlatform::Antigravity), Some(v)) => Some(format!("Antigravity {v}")),
+        (Some(SessionPlatform::Antigravity), None) => Some("Antigravity".to_owned()),
+        (_, Some(v)) => Some(format!("Claude Code {v}")),
+        (_, None) => None,
+    };
     let branch = or_unknown(&s.git_branch);
     let cpu = indicator_text(i.cpu);
     // Text and width together: what is fixed interface text is measured by `fixed_width`
@@ -324,9 +361,9 @@ fn title_line(i: &Snapshot, cols: usize) -> String {
             t.push_str(&format!("  branch {branch}"));
             l += fixed_width("  branch ") + width(branch);
         }
-        if let (true, Some(v)) = (with_version, version) {
-            t.push_str(&format!("  Claude Code {v}"));
-            l += fixed_width("  Claude Code ") + width(v);
+        if let (true, Some(badge)) = (with_version, source_badge.as_deref()) {
+            t.push_str(&format!("  {badge}"));
+            l += 2 + width(badge);
         }
         t.push_str(&format!("  {cpu}"));
         l += 2 + fixed_width(&cpu);

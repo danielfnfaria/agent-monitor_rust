@@ -45,9 +45,9 @@ A barra de título e a barra de status SHALL receber um fundo próprio, que dest
 
 ### Requirement: Temas declarados pelo usuário
 
-O sistema SHALL permitir declarar temas no arquivo de configuração e escolher qual fica ativo. Cada tema SHALL permitir definir, no mínimo, a cor de cada família de modelo e as cores de estado (erro, em execução, concluído), aceitando tanto nomes de cor do terminal quanto valores hexadecimais.
+O sistema SHALL permitir declarar temas no arquivo de configuração e escolher qual fica ativo. Cada tema SHALL permitir definir, no mínimo, a cor de cada família de modelo (`opus`, `sonnet`, `haiku`, `gemini_pro`, `gemini_flash`, `gemini`, `unknown`) e as cores de estado (erro, em execução, concluído), aceitando tanto nomes de cor do terminal quanto valores hexadecimais.
 
-Um tema SHALL poder ser parcial: toda cor que ele não declarar SHALL continuar vindo do terminal.
+Um tema SHALL poder ser parcial: toda cor que ele não declarar SHALL continuar vindo do tema padrão herdado do terminal, sem aviso nem erro.
 
 #### Scenario: Tema completo
 
@@ -56,8 +56,8 @@ Um tema SHALL poder ser parcial: toda cor que ele não declarar SHALL continuar 
 
 #### Scenario: Tema parcial
 
-- **WHEN** o tema ativo declara apenas a cor de uma família de modelo
-- **THEN** essa família usa a cor declarada e todas as demais continuam vindo do terminal
+- **WHEN** o tema ativo declara apenas a cor de uma família de modelo (por exemplo apenas `opus`, ou apenas `gemini_pro`)
+- **THEN** essa família usa a cor declarada e todas as demais continuam vindo do padrão herdado do terminal
 
 #### Scenario: Tema ativo inexistente
 
