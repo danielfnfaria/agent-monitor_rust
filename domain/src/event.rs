@@ -94,6 +94,13 @@ impl SessionColor {
     }
 }
 
+/// Platform that produced the observed session transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionPlatform {
+    ClaudeCode,
+    Antigravity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     SessionStart {
@@ -101,8 +108,10 @@ pub enum Event {
         session: SessionId,
         directory: Option<String>,
         git_branch: Option<String>,
-        /// Version of Claude Code that wrote the transcript; absent is `None`.
+        /// Version of the tool that wrote the transcript; absent is `None`.
         version: Option<String>,
+        /// Platform that wrote the transcript; absent is `None`.
+        platform: Option<SessionPlatform>,
     },
     UserPrompt {
         timestamp: DateTime<Utc>,

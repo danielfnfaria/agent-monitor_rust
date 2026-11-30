@@ -1,8 +1,9 @@
 # agent-monitor (Rust)
 
-A terminal panel that watches a Claude Code session live — the main session, the tree of
-running agents, an event log, and a status bar. **Read-only**: it reads the transcripts
-under `~/.claude/projects/` and never writes anything there.
+A terminal panel that watches a **Claude Code** or **Antigravity CLI (`agy`)** session live —
+the main session, the tree of running agents, an event log, and a status bar. **Read-only**: it
+reads the transcripts under `~/.claude/projects/` and `~/.gemini/antigravity-cli/brain/` and
+never writes anything there (nor opens Antigravity's SQLite WAL databases).
 
 ## Build and run
 
@@ -19,10 +20,15 @@ agent-monitor                            # from any project directory
 ```
 
 ```
-usage: agent-monitor [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]
-       agent-monitor --headless [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]
+usage: agent-monitor [--source auto|claude|antigravity] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]
+       agent-monitor --headless [--source auto|claude|antigravity] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]
        agent-monitor --help | --version
 ```
+
+`--source auto` (the default) compares the most recent Claude Code and Antigravity CLI sessions
+for the target project and watches whichever was updated most recently. Pass `--source claude`
+or `--source antigravity` to restrict discovery to one platform. `--file PATH` auto-detects the
+transcript format.
 
 `--stats` prints, on exit and after the terminal is restored, the average CPU of the panel
 itself. `--headless` prints the observed state as text, without a TUI — useful for checking
@@ -83,8 +89,9 @@ that the expensive way.
 
 They come from the specs:
 
-- **Read-only.** Never create, change, or delete anything under `~/.claude`. There is a
-  test that runs the whole TUI loop over a static copy and compares tree, sizes and mtimes.
+- **Read-only.** Never create, change, or delete anything under `~/.claude` or
+  `~/.gemini/antigravity-cli` (including never opening SQLite WAL databases). There is a
+  test that runs over static copies of every fixture and compares tree, sizes and mtimes.
 - **No invented progress.** Claude Code does not report how much of a task is done; any
   percentage on screen would be a lie.
 - **A missing field reads as unknown**, never as a default dressed up as real.
@@ -110,6 +117,7 @@ stay readable on light and dark terminals alike. To override, write
 | `openspec/specs/` | **The contract**, in Portuguese. Behaviour, not implementation. Each scenario is a test. |
 | `openspec/changes/` | Proposals, designs and task lists, in Portuguese. |
 | `docs/PLATAFORMA.md` | What Claude Code writes to disk, measured — and the pitfalls of the format. |
+| `docs/PLATAFORMA_ANTIGRAVITY.md` | What Antigravity CLI (`agy`) writes to disk, measured — and the pitfalls of the format. |
 | `docs/ACHADOS.md` | The 19 defects of the Python implementation, with the test that catches each. |
 | `docs/DESEMPENHO.md` | Where the Python version's CPU goes, and the target for this one. |
 | `tests/fixtures/` | Real, anonymised transcripts: 3-level hierarchy, stopped agent, agent without metadata, invalid JSON, truncated line, unknown type. |

@@ -2,7 +2,7 @@
 //! function: does not read the environment nor touch disk, so the unit tests
 //! cover everything without spawning a process.
 
-use crate::discovery::Request;
+use crate::discovery::{Request, SourceChoice};
 use crate::headless;
 use crate::tui::config::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, MIN_FRAME_RATE};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::time::Duration;
 pub const NAME: &str = "agent-monitor";
 
 /// Usage summary: goes to `stderr` along with the argument error (code 2).
-pub const USAGE: &str = "usage: agent-monitor [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]\n       agent-monitor --headless [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]\n       agent-monitor --help | --version";
+pub const USAGE: &str = "usage: agent-monitor [--source auto|claude|antigravity] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]\n       agent-monitor --headless [--source auto|claude|antigravity] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]\n       agent-monitor --help | --version";
 
 /// What the user asked for.
 #[derive(Debug, Clone)]
@@ -28,14 +28,16 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub struct Target {
     pub request: Request,
-    /// Equivalent of `~/.claude`; `None` = `$HOME/.claude`.
+    /// Explicit root directory (`--root`); `None` uses `$HOME/.claude` and `$HOME/.gemini/antigravity-cli`.
     pub root: Option<PathBuf>,
+    /// Which session source(s) to search (`--source`).
+    pub source: SourceChoice,
 }
 
 pub fn help_text() -> String {
     format!(
-        "agent-monitor {version}: read-only terminal panel for a Claude Code session\n\
-         and its sub-agents.\n\
+        "agent-monitor {version}: read-only terminal panel for a Claude Code or\n\
+         Antigravity CLI session and its sub-agents.\n\
          \n\
          {USAGE}\n\
          \n\
@@ -43,10 +45,11 @@ pub fn help_text() -> String {
          Without a target, observes the most recent session of the current directory.\n\
          \n\
          Target options:\n\
-         \x20 --file PATH      .jsonl transcript to observe\n\
-         \x20 --session ID         session identifier\n\
-         \x20 --project DIR       working path of the project (its most recent session)\n\
-         \x20 --root DIR          Claude Code directory (default: $HOME/.claude); only read\n\
+         \x20 --source KIND   session source: auto (default), claude, or antigravity\n\
+         \x20 --file PATH     .jsonl transcript to observe\n\
+         \x20 --session ID    session identifier\n\
+         \x20 --project DIR   working path of the project (its most recent session)\n\
+         \x20 --root DIR      data directory (default: $HOME/.claude and $HOME/.gemini/antigravity-cli); only read\n\
          \n\
          Headless mode (no panel; prints a summary per round and the CPU measurement):\n\
          \x20 --headless          enables headless mode\n\
@@ -81,11 +84,12 @@ pub fn help_text() -> String {
          \x20 frame_rate = N     animation frames per second, from {min} to {max}; default {default}.\n\
          \x20                    Limits only the animation: new data appears without waiting for the frame.\n\
          \x20 theme = \"name\"     active theme, defined in [themes.name]\n\
-         \x20 [themes.name]      colors: text, background, border, opus, sonnet, haiku, unknown,\n\
-         \x20                    running, done, error, arrow, session, effort, dim, bar_background,\n\
-         \x20                    bar_text. Without a theme, the panel inherits the terminal's colors (the\n\
-         \x20                    bars' strip uses the palette's black). For an exact shade, declare it:\n\
-         \x20                    bar_background = \"#232330\" (hexadecimal is accepted).\n",
+         \x20 [themes.name]      colors: text, background, border, opus, sonnet, haiku, gemini_pro,\n\
+         \x20                    gemini_flash, gemini, unknown, running, done, error, arrow, session,\n\
+         \x20                    effort, dim, bar_background, bar_text. Without a theme, the panel\n\
+         \x20                    inherits the terminal's colors (the bars' strip uses the palette's\n\
+         \x20                    black). For an exact shade, declare it: bar_background = \"#232330\"\n\
+         \x20                    (hexadecimal is accepted).\n",
         version = env!("CARGO_PKG_VERSION"),
         min = MIN_FRAME_RATE,
         max = MAX_FRAME_RATE,
@@ -108,6 +112,7 @@ pub fn parse(
         ..Request::default()
     };
     let mut root = None;
+    let mut source = SourceChoice::Auto;
     let mut headless_mode = false;
     let mut statistics = false;
     let mut config = headless::Config::defaults(Duration::from_secs(10));
@@ -121,6 +126,7 @@ pub fn parse(
         match flag.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "--version" => return Ok(Command::Version),
+            "--source" => source = parse_source(&value()?)?,
             "--file" => request.file = Some(PathBuf::from(value()?)),
             "--session" => request.session = Some(value()?),
             "--project" => request.project = Some(PathBuf::from(value()?)),
@@ -153,7 +159,11 @@ pub fn parse(
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
         }
     }
-    let target = Target { request, root };
+    let target = Target {
+        request,
+        root,
+        source,
+    };
     if headless_mode {
         if statistics {
             return Err(format!("--stats only applies to the panel\n{USAGE}"));
@@ -163,6 +173,17 @@ pub fn parse(
     match headless_option {
         Some(option) => Err(format!("{option} only applies with --headless\n{USAGE}")),
         None => Ok(Command::Panel(target, statistics)),
+    }
+}
+
+fn parse_source(text: &str) -> Result<SourceChoice, String> {
+    match text {
+        "auto" => Ok(SourceChoice::Auto),
+        "claude" => Ok(SourceChoice::Claude),
+        "antigravity" => Ok(SourceChoice::Antigravity),
+        other => Err(format!(
+            "invalid source: {other} (expected auto, claude, or antigravity)\n{USAGE}"
+        )),
     }
 }
 
@@ -250,6 +271,7 @@ mod tests {
             "--no-recompute",
             "--quiet",
             "--stats",
+            "--source",
             "--file",
             "--session",
             "--project",
@@ -261,8 +283,28 @@ mod tests {
             "XDG_CONFIG_HOME",
             "theme",
             "themes",
+            "gemini_pro",
+            "gemini_flash",
         ] {
             assert!(help.contains(expected), "missing {expected:?}");
         }
+    }
+
+    #[test]
+    fn source_flag_parses_known_values_and_rejects_unknown() {
+        let Ok(Command::Panel(t, _)) = parse_args(&[]) else {
+            panic!("expected panel");
+        };
+        assert_eq!(t.source, SourceChoice::Auto);
+        let Ok(Command::Panel(t, _)) = parse_args(&["--source", "claude"]) else {
+            panic!("expected panel");
+        };
+        assert_eq!(t.source, SourceChoice::Claude);
+        let Ok(Command::Panel(t, _)) = parse_args(&["--source", "antigravity"]) else {
+            panic!("expected panel");
+        };
+        assert_eq!(t.source, SourceChoice::Antigravity);
+        let err = parse_args(&["--source", "other"]).unwrap_err();
+        assert!(err.contains("invalid source: other"), "{err}");
     }
 }

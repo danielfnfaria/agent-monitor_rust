@@ -76,6 +76,7 @@ fn translation_basic() {
             directory: Some("/Users/dev/proj-demo".into()),
             git_branch: Some("main".into()),
             version: Some("2.1.329".into()),
+            platform: Some(domain::SessionPlatform::ClaudeCode),
         }
     );
 

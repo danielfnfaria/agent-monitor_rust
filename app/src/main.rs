@@ -1,6 +1,6 @@
 use app::cli::{self, Command, Target};
 use app::cpu::process_cpu_time;
-use app::discovery::{ChosenSession, resolve};
+use app::discovery::{ChosenSession, resolve_multi, resolve_with_root};
 use app::headless;
 use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL};
 use app::polling::POLL_INTERVAL;
@@ -94,7 +94,7 @@ fn run() -> Result<u8, Failure> {
         Command::Headless(target, config) => {
             let chosen = choose(&target)?;
             let out = &mut io::stdout().lock();
-            headless::run(&chosen.path, &config, out)
+            headless::run_session(&chosen, &config, out)
                 .map_err(|e| Failure::Execution(read_error(&chosen, &e)))?;
             Ok(0)
         }
@@ -103,15 +103,28 @@ fn run() -> Result<u8, Failure> {
 }
 
 fn choose(target: &Target) -> Result<ChosenSession, Failure> {
-    let root = match &target.root {
-        Some(r) => r.clone(),
-        None => PathBuf::from(
-            std::env::var_os("HOME")
-                .ok_or_else(|| Failure::Execution("HOME not set; use --root".to_owned()))?,
-        )
-        .join(".claude"),
-    };
-    resolve(&root, &target.request).map_err(|e| Failure::Execution(e.to_string()))
+    if let Some(root) = &target.root {
+        return resolve_with_root(root, target.source, &target.request)
+            .map_err(|e| Failure::Execution(e.to_string()));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if target.request.file.is_some() {
+        let agy_root = home
+            .as_ref()
+            .map(|h| h.join(".gemini").join("antigravity-cli"));
+        return resolve_multi(None, agy_root.as_deref(), target.source, &target.request)
+            .map_err(|e| Failure::Execution(e.to_string()));
+    }
+    let home = home.ok_or_else(|| Failure::Execution("HOME not set; use --root".to_owned()))?;
+    let claude_root = home.join(".claude");
+    let agy_root = home.join(".gemini").join("antigravity-cli");
+    resolve_multi(
+        Some(&claude_root),
+        Some(&agy_root),
+        target.source,
+        &target.request,
+    )
+    .map_err(|e| Failure::Execution(e.to_string()))
 }
 
 fn read_error(chosen: &ChosenSession, e: &io::Error) -> String {
@@ -139,13 +152,9 @@ fn panel(target: &Target, statistics: bool) -> Result<u8, Failure> {
 
     // The history load comes before taking over the terminal: an error here
     // comes out on the normal screen, readable.
-    let (mut poller, mut observer) = Observer::start(
-        &chosen.path,
-        POLL_INTERVAL,
-        STALENESS_INTERVAL,
-        DEFAULT_LOG_CAP,
-    )
-    .map_err(|e| Failure::Execution(read_error(&chosen, &e)))?;
+    let (mut poller, mut observer) =
+        Observer::start_for_session(&chosen, POLL_INTERVAL, STALENESS_INTERVAL, DEFAULT_LOG_CAP)
+            .map_err(|e| Failure::Execution(read_error(&chosen, &e)))?;
 
     let parameters = Parameters {
         frame_rate: configuracao.frame_rate,

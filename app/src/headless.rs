@@ -2,7 +2,9 @@
 //! prints a summary per round and measures the cost of reading.
 
 use crate::cpu::process_cpu_time;
+use crate::discovery::ChosenSession;
 use crate::observer::{Observer, now};
+use crate::polling::Poller;
 use chrono::TimeDelta;
 use domain::Tokens;
 use std::io::{self, Write};
@@ -103,18 +105,39 @@ fn summary_line(round: u64, observer: &Observer, recalculate: bool) -> String {
     )
 }
 
-/// Observes `transcript` for `config.duration`. Read errors on the initial
-/// load are fatal; round failures are printed and the observation continues.
+/// Observes `transcript` (Claude Code format) for `config.duration`.
 pub fn run(transcript: &Path, config: &Config, out: &mut impl Write) -> io::Result<Measurement> {
+    run_with_starter(transcript, config, out, || {
+        Observer::start(
+            transcript,
+            config.interval,
+            config.staleness,
+            config.log_cap,
+        )
+    })
+}
+
+/// Observes a resolved session (Claude Code or Antigravity CLI) for `config.duration`.
+pub fn run_session(
+    chosen: &ChosenSession,
+    config: &Config,
+    out: &mut impl Write,
+) -> io::Result<Measurement> {
+    run_with_starter(&chosen.path, config, out, || {
+        Observer::start_for_session(chosen, config.interval, config.staleness, config.log_cap)
+    })
+}
+
+fn run_with_starter(
+    transcript: &Path,
+    config: &Config,
+    out: &mut impl Write,
+    start: impl FnOnce() -> io::Result<(Poller, Observer)>,
+) -> io::Result<Measurement> {
     let wall_start = Instant::now();
     let cpu_start = process_cpu_time();
 
-    let (mut poller, mut observer) = Observer::start(
-        transcript,
-        config.interval,
-        config.staleness,
-        config.log_cap,
-    )?;
+    let (mut poller, mut observer) = start()?;
     let cpu_load = difference(process_cpu_time(), cpu_start);
     if config.per_round {
         writeln!(out, "{}", summary_line(0, &observer, config.recalculate))?;
