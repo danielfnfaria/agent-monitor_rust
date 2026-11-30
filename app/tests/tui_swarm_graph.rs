@@ -171,13 +171,7 @@ fn sample_swarm_snapshot() -> Snapshot {
             text: "read discovery.rs".into(),
         },
     ];
-    build_snapshot(
-        Some(SessionPlatform::Antigravity),
-        true,
-        None,
-        &specs,
-        logs,
-    )
+    build_snapshot(Some(SessionPlatform::Antigravity), true, None, &specs, logs)
 }
 
 fn drawn_buffer(frame: &Frame) -> Buffer {
@@ -699,4 +693,176 @@ fn working_bee_flutters_wing_across_ticks_while_waiting_bee_stays_still() {
     assert_ne!(find(&f0, "w-discovery")[1], find(&f1, "w-discovery")[1]);
     // Waiting bee (`cli-dev`) remains peacefully asleep across ticks.
     assert_eq!(find(&f0, "w-cli-dev"), find(&f1, "w-cli-dev"));
+}
+
+#[test]
+fn agy_swarm_fixture_observer_renders_queen_and_workers_in_tui_buffer() {
+    use app::auto_discovery::detect_with_root;
+    use app::discovery::{SourceChoice, antigravity_transcript_path};
+    use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL, now};
+    use common::{TempDir, copy_dir, fixture, mtime_ago};
+    use domain::AgentState;
+    use std::collections::HashSet;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    const SWARM_IDS: [&str; 6] = [
+        "90000000-0000-4000-8000-000000000000",
+        "90000000-0000-4000-8000-000000000001",
+        "90000000-0000-4000-8000-000000000002",
+        "90000000-0000-4000-8000-000000000003",
+        "90000000-0000-4000-8000-000000000004",
+        "90000000-0000-4000-8000-000000000005",
+    ];
+
+    let tmp = TempDir::new();
+    let root = tmp.path().join("agy");
+    copy_dir(&fixture("agy_swarm"), &root);
+    for id in SWARM_IDS {
+        mtime_ago(&antigravity_transcript_path(&root, id), 2);
+    }
+
+    let staleness = STALENESS_INTERVAL
+        .to_std()
+        .unwrap_or(Duration::from_secs(300));
+    let detection = detect_with_root(
+        &root,
+        SourceChoice::Auto,
+        Path::new("/Users/dev/proj-swarm"),
+        None,
+        SystemTime::now(),
+        staleness,
+    )
+    .expect("detect agy_swarm session");
+    assert!(detection.active);
+    assert_eq!(detection.chosen.session.as_str(), SWARM_IDS[0]);
+
+    let (_poller, observer) = Observer::start_for_session(
+        &detection.chosen,
+        Duration::from_millis(50),
+        STALENESS_INTERVAL,
+        DEFAULT_LOG_CAP,
+    )
+    .expect("start observer for agy_swarm");
+
+    let snap = Snapshot::from_observer(&observer, Theme::default(), View::default(), now(), None);
+    assert!(
+        is_swarm_session(&snap),
+        "agy_swarm fixture must activate Swarm visuals"
+    );
+
+    let frame = layout(&snap, 160, 50);
+    assert_frame_geometry(&frame);
+    assert_eq!(frame.graph.stage, Stage::Full);
+    assert_eq!(frame.graph.nodes.len(), 5);
+
+    let buf = drawn_buffer(&frame);
+
+    // Queen Bee (`coordinator ♛`) rendered at root with gold border, crown color, and pixel art.
+    let root_area = frame.graph.root.expect("coordinator root");
+    let root_joined = root_text(&frame).join("\n");
+    assert!(root_joined.contains("coordinator ♛"), "{root_joined}");
+    assert!(
+        root_joined.contains('▀') && root_joined.contains('▄') && root_joined.contains('█'),
+        "queen bee sprite missing:\n{root_joined}"
+    );
+    assert_eq!(buf[(root_area.x, root_area.y)].fg, QUEEN_PALETTE.accent);
+    let mut saw_crown = false;
+    let mut saw_pixel = false;
+    for y in root_area.y..root_area.y + root_area.height {
+        for x in root_area.x..root_area.x + root_area.width {
+            let cell = &buf[(x, y)];
+            if cell.fg == CROWN_BRIGHT {
+                saw_crown = true;
+            }
+            if cell.symbol() == "▀"
+                && matches!(cell.fg, Color::Rgb(_, _, _))
+                && matches!(cell.bg, Color::Rgb(_, _, _))
+            {
+                saw_pixel = true;
+            }
+        }
+    }
+    assert!(saw_crown, "queen bee crown color missing from buffer");
+    assert!(
+        saw_pixel,
+        "queen bee half-block RGB cell missing from buffer"
+    );
+
+    let node_by_id = |id: &str| {
+        frame
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id.as_str() == id)
+            .expect(id)
+    };
+
+    // Workers: `code-scout` (stopped), `monitor` (waiting), `discovery-dev` (working), `helper-auditor` (working).
+    let scout = node_by_id(SWARM_IDS[1]);
+    let scout_txt = node_text(&frame, scout).join("\n");
+    assert!(scout_txt.contains("code-scout"), "{scout_txt}");
+    assert!(scout_txt.contains("× stopped"), "{scout_txt}");
+    let scout_fg = buf[(scout.area.x, scout.area.y)].fg;
+    assert_eq!(
+        scout_fg,
+        effective_worker_palette("code-scout", AgentState::Interrupted).accent
+    );
+
+    let monitor = node_by_id(SWARM_IDS[2]);
+    let monitor_lines = node_text(&frame, monitor);
+    let monitor_txt = monitor_lines.join("\n");
+    assert!(monitor_txt.contains("monitor"), "{monitor_txt}");
+    assert!(monitor_txt.contains("○ waiting"), "{monitor_txt}");
+    assert!(
+        monitor_lines[1].contains('z'),
+        "waiting worker should display sleeping `z`:\n{monitor_txt}"
+    );
+    let monitor_fg = buf[(monitor.area.x, monitor.area.y)].fg;
+    assert_eq!(monitor_fg, worker_palette("monitor").accent);
+
+    let dev = node_by_id(SWARM_IDS[3]);
+    let dev_txt = node_text(&frame, dev).join("\n");
+    assert!(dev_txt.contains("discovery-dev"), "{dev_txt}");
+    assert!(dev_txt.contains("● working"), "{dev_txt}");
+    assert!(!dev_txt.contains(" z "));
+    let dev_fg = buf[(dev.area.x, dev.area.y)].fg;
+    assert_eq!(dev_fg, worker_palette("discovery-dev").accent);
+
+    let helper = node_by_id(SWARM_IDS[4]);
+    let helper_txt = node_text(&frame, helper).join("\n");
+    assert!(helper_txt.contains("helper-auditor"), "{helper_txt}");
+    assert!(helper_txt.contains("● working"), "{helper_txt}");
+    let helper_fg = buf[(helper.area.x, helper.area.y)].fg;
+    assert_eq!(helper_fg, worker_palette("helper-auditor").accent);
+
+    // Non-swarm child (`Path Verifier`) under `discovery-dev` renders at depth 2 with spinner card.
+    let verifier = node_by_id(SWARM_IDS[5]);
+    assert_eq!(helper.column, 2);
+    assert_eq!(verifier.column, 2);
+    let verifier_txt = node_text(&frame, verifier).join("\n");
+    assert!(verifier_txt.contains("research"), "{verifier_txt}");
+    assert!(verifier_txt.contains("Path Verifier"), "{verifier_txt}");
+    assert!(verifier_txt.contains('⠋'), "{verifier_txt}");
+
+    // Distinct colors across worker cards and coordinator in the rendered buffer.
+    let distinct_colors: HashSet<Color> = [
+        buf[(root_area.x, root_area.y)].fg,
+        scout_fg,
+        monitor_fg,
+        dev_fg,
+        helper_fg,
+    ]
+    .into_iter()
+    .collect();
+    assert!(
+        distinct_colors.len() >= 3,
+        "expected distinct colors across coordinator and swarm workers, got {distinct_colors:?}"
+    );
+
+    let legend = frame.text(Region::Legend);
+    assert!(legend.contains("♛ coordinator"), "{legend}");
+    assert!(legend.contains("● 2 working"), "{legend}");
+    assert!(legend.contains("○ 1 waiting"), "{legend}");
+    assert!(legend.contains("× 1 stopped"), "{legend}");
 }

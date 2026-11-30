@@ -1,3 +1,4 @@
+use app::auto_discovery;
 use app::cli::{self, Command, Target};
 use app::cpu::process_cpu_time;
 use app::discovery::{ChosenSession, resolve_multi, resolve_with_root};
@@ -14,7 +15,7 @@ use ratatui::backend::CrosstermBackend;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What the panel measured about itself (`--stats`).
 struct Measure {
@@ -103,11 +104,47 @@ fn run() -> Result<u8, Failure> {
 }
 
 fn choose(target: &Target) -> Result<ChosenSession, Failure> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if target.auto {
+        let target_dir = target
+            .request
+            .project
+            .as_deref()
+            .unwrap_or(&target.request.current_dir);
+        let staleness = STALENESS_INTERVAL
+            .to_std()
+            .unwrap_or(Duration::from_secs(300));
+        let detection = if let Some(root) = &target.root {
+            auto_discovery::detect_with_root(
+                root,
+                target.source,
+                target_dir,
+                home.as_deref(),
+                SystemTime::now(),
+                staleness,
+            )
+        } else {
+            let home =
+                home.ok_or_else(|| Failure::Execution("HOME not set; use --root".to_owned()))?;
+            let claude_root = home.join(".claude");
+            let agy_root = home.join(".gemini").join("antigravity-cli");
+            auto_discovery::detect_multi(
+                Some(&claude_root),
+                Some(&agy_root),
+                target.source,
+                target_dir,
+                Some(&home),
+                SystemTime::now(),
+                staleness,
+            )
+        }
+        .map_err(|e| Failure::Execution(e.to_string()))?;
+        return Ok(detection.chosen);
+    }
     if let Some(root) = &target.root {
         return resolve_with_root(root, target.source, &target.request)
             .map_err(|e| Failure::Execution(e.to_string()));
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     if target.request.file.is_some() {
         let agy_root = home
             .as_ref()

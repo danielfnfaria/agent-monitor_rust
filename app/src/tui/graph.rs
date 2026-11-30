@@ -642,15 +642,7 @@ impl<'a> Graph<'a> {
                     &mut pixel_cells,
                 );
             } else if self.swarm && stage == Stage::Full {
-                self.draw_swarm_helper_full_node(
-                    n,
-                    x,
-                    y,
-                    w,
-                    screen_y,
-                    &mut grid,
-                    &mut highlights,
-                );
+                self.draw_swarm_helper_full_node(n, x, y, w, screen_y, &mut grid, &mut highlights);
             } else {
                 let family = Role::Family(Family::from_model(n.v.model.as_deref()));
                 let (lines, marks) = self.node_lines(n, stage, w);
@@ -1019,7 +1011,14 @@ impl<'a> Graph<'a> {
                 let row_idx = k + 1;
                 for seg in segments {
                     let c = seg.color.unwrap_or_else(|| theme.color(seg.role));
-                    extra_hl.push((row_idx, 1 + prefix_len + seg.x, seg.width, seg.role, c, false));
+                    extra_hl.push((
+                        row_idx,
+                        1 + prefix_len + seg.x,
+                        seg.width,
+                        seg.role,
+                        c,
+                        false,
+                    ));
                 }
                 lines.push(finished_box_line(format!("{pad}{text}"), interior, "│"));
             }
@@ -1072,7 +1071,16 @@ impl<'a> Graph<'a> {
         for (k, l) in lines.iter().enumerate() {
             grid.write(0, root_y + k, l);
             if k == 0 {
-                push_highlight(highlights, screen_y, 0, root_y, width, Role::Session, gold, false);
+                push_highlight(
+                    highlights,
+                    screen_y,
+                    0,
+                    root_y,
+                    width,
+                    Role::Session,
+                    gold,
+                    false,
+                );
                 // Bold coordinator title & gleaming crown badge `♛`.
                 if let Some(crown_col) = cell_of_char(l, '♛') {
                     if crown_col > 2 {
@@ -1127,7 +1135,16 @@ impl<'a> Graph<'a> {
         }
         for (row_idx, col, lw, role, color, bold) in extra_hl {
             if row_idx < rh {
-                push_highlight(highlights, screen_y, col, root_y + row_idx, lw, role, color, bold);
+                push_highlight(
+                    highlights,
+                    screen_y,
+                    col,
+                    root_y + row_idx,
+                    lw,
+                    role,
+                    color,
+                    bold,
+                );
             }
         }
 
@@ -1197,16 +1214,7 @@ impl<'a> Graph<'a> {
                 AgentState::Interrupted => "×",
             };
             grid.write(x, y, glyph);
-            push_highlight(
-                highlights,
-                screen_y,
-                x,
-                y,
-                1,
-                role_for_node,
-                accent,
-                n.live,
-            );
+            push_highlight(highlights, screen_y, x, y, 1, role_for_node, accent, n.live);
             return;
         }
 
@@ -1430,14 +1438,7 @@ impl<'a> Graph<'a> {
             palette,
         );
         for (r, row_glyphs) in sprite.iter().enumerate() {
-            write_sprite_row(
-                grid,
-                pixel_cells,
-                screen_y,
-                x + 2,
-                y + 1 + r,
-                row_glyphs,
-            );
+            write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1 + r, row_glyphs);
         }
     }
 

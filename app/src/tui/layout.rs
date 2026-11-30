@@ -319,8 +319,16 @@ fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
             .fixed("   ")
             .fixed_colored(
                 &format!("● {working} working"),
-                if working > 0 { Role::Running } else { Role::Dim },
-                if working > 0 { WORKING_GREEN } else { SLEEP_MUTED },
+                if working > 0 {
+                    Role::Running
+                } else {
+                    Role::Dim
+                },
+                if working > 0 {
+                    WORKING_GREEN
+                } else {
+                    SLEEP_MUTED
+                },
             )
             .fixed("   ")
             .fixed_colored(&format!("○ {waiting} waiting"), Role::Dim, SLEEP_MUTED);
@@ -573,8 +581,8 @@ fn actor(
         }
         Origin::Subagent(id) => match i.tree.agent(id) {
             Some(a) => {
-                let color = (swarm && is_swarm_worker(a))
-                    .then(|| worker_palette(&worker_label(a)).accent);
+                let color =
+                    (swarm && is_swarm_worker(a)).then(|| worker_palette(&worker_label(a)).accent);
                 (
                     names.of_agent(a),
                     Family::from_model(a.model.as_deref()),
@@ -670,7 +678,9 @@ fn log_lines(i: &Snapshot, cols: usize, height: usize) -> Vec<(String, Vec<Segme
     let window = log_window(i, height).0;
     let mut columns = Columns::default();
     for e in window {
-        columns.actor = columns.actor.max(width(&actor(i, &names, &e.origin, swarm).0));
+        columns.actor = columns
+            .actor
+            .max(width(&actor(i, &names, &e.origin, swarm).0));
         let (body, _) = split_omitted(&e.text);
         if let (Some(f), _) = tool_and_rest(e, body) {
             columns.tool = columns.tool.max(width(&f));

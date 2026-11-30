@@ -1083,3 +1083,64 @@ fn read_only_invariant_leaves_roots_and_sqlite_stubs_untouched() {
     assert_eq!(before_claude, snapshot_tree(&claude_root));
     assert_eq!(before_agy, snapshot_tree(&agy_root));
 }
+
+#[test]
+fn antigravity_active_swarm_worker_keeps_waiting_coordinator_active() {
+    let tmp = TempDir::new();
+    let agy_root = tmp.path().join("agy");
+    let project = "/Users/dev/agy-swarm-active";
+    let now = SystemTime::now();
+
+    let coord_id = "92000000-0000-4000-8000-000000000000";
+    let worker_id = "92000000-0000-4000-8000-000000000001";
+    let newer_idle_id = "92000000-0000-4000-8000-000000000002";
+
+    append_agy_history(
+        &agy_root,
+        &format!(
+            r#"{{"display":"/swarm build","timestamp":1796037300000,"workspace":"{project}","conversationId":"{coord_id}"}}"#
+        ),
+    );
+    let coord_path = antigravity_transcript_path(&agy_root, coord_id);
+    fs::create_dir_all(coord_path.parent().expect("coord parent")).expect("create coord dir");
+    let coord_lines = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-30T11:30:00Z","content":"<USER_REQUEST>\n/swarm build\n</USER_REQUEST>"}"#.to_owned(),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T11:30:02Z","model":"gemini-4-neon-high","tool_calls":[{"name":"swarm","args":{"action":"\"add\"","brief":"\"Implement feature\"","name":"\"worker-dev\""}}]}"#.to_owned(),
+        format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T11:30:03Z","content":"Created At: 2026-11-30T08:30:03-03:00\n{{\"status\":\"added\",\"name\":\"worker-dev\",\"model\":\"gemini-4-neon-high\",\"conversation_id\":\"{worker_id}\"}}"}}"#
+        ),
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T11:30:05Z","model":"gemini-4-neon-high","tool_calls":[{"name":"swarm_wait","args":{"mentions_only":"true","since":"1"}}]}"#.to_owned(),
+    ];
+    fs::write(&coord_path, format!("{}\n", coord_lines.join("\n"))).expect("write coord");
+    // Coordinator parked on swarm_wait 90s ago; worker is actively running 3s ago.
+    set_mtime(&coord_path, now - Duration::from_secs(90));
+    write_agy_child(&agy_root, worker_id, true, now - Duration::from_secs(3));
+
+    // Newer idle Antigravity session (1s ago) without active workers.
+    write_agy_session(
+        &agy_root,
+        project,
+        newer_idle_id,
+        false,
+        &[],
+        now - Duration::from_secs(1),
+    );
+
+    let det = detect_multi(
+        None,
+        Some(&agy_root),
+        SourceChoice::Auto,
+        Path::new(project),
+        None,
+        now,
+        STALENESS,
+    )
+    .expect("detect swarm session");
+
+    assert_eq!(det.chosen.session.as_str(), coord_id);
+    assert!(
+        det.active,
+        "running swarm worker must keep waiting coordinator marked active"
+    );
+    assert!(det.effective_mtime > now - Duration::from_secs(10));
+}
