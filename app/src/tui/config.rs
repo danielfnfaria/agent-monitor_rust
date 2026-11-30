@@ -94,7 +94,7 @@ const ROOT_KEYS: [&str; 3] = ["theme", "themes", "frame_rate"];
 /// Each theme color key, in English, and where it lands in the [`Theme`].
 type Field = fn(&mut Theme) -> &mut Color;
 
-const COLORS: [(&str, Field); 19] = [
+const COLORS: [(&str, Field); 21] = [
     ("text", |t| &mut t.text),
     ("background", |t| &mut t.background),
     ("border", |t| &mut t.border),
@@ -113,6 +113,8 @@ const COLORS: [(&str, Field); 19] = [
     ("effort", |t| &mut t.effort),
     ("dim", |t| &mut t.dim),
     ("bar_background", |t| &mut t.bar_background),
+    ("bar_claude", |t| &mut t.bar_claude),
+    ("bar_antigravity", |t| &mut t.bar_antigravity),
     ("bar_text", |t| &mut t.bar_text),
 ];
 

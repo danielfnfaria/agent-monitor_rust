@@ -148,6 +148,8 @@ session = "#123456"
 effort = "light red"
 dim = "black"
 bar_background = "#101010"
+bar_claude = "#d97757"
+bar_antigravity = "#1a73e8"
 bar_text = "white"
 "##;
 
@@ -176,6 +178,8 @@ fn complete_theme_uses_exactly_the_declared_colors() {
             effort: Color::LightRed,
             dim: Color::Black,
             bar_background: Color::Rgb(16, 16, 16),
+            bar_claude: Color::Rgb(0xd9, 0x77, 0x57),
+            bar_antigravity: Color::Rgb(0x1a, 0x73, 0xe8),
             bar_text: Color::White,
         }
     );
