@@ -3,7 +3,7 @@
 //! to color. TOML reading lives in `config` and calls [`color_from_text`]; what
 //! drawing paints has already come out of it, so validating and drawing do not diverge.
 
-use domain::SessionColor;
+use domain::{SessionColor, SessionPlatform};
 use ratatui::style::Color;
 
 /// Model family: what the color of the node, the log and the legend stands for.
@@ -91,11 +91,30 @@ pub struct Theme {
     /// than the window background). Whoever wants an exact shade declares `bar_background`
     /// in the TOML, which accepts hexadecimal (e.g. `#232330`).
     pub bar_background: Color,
+    /// Title bar background when observing a Claude Code session (named ANSI by default).
+    pub bar_claude: Color,
+    /// Title bar background when observing an Antigravity / Gemini session (named ANSI by default).
+    pub bar_antigravity: Color,
     /// Foreground of the text over the bar (light, never `Reset`).
     pub bar_text: Color,
 }
 
 impl Theme {
+    /// Background and foreground colors of the top title bar for `platform`.
+    /// When the platform is known, uses its distinct named ANSI strip with high-contrast
+    /// white text (unless the user customized `bar_text`).
+    pub fn title_bar_colors(&self, platform: Option<SessionPlatform>) -> (Color, Color) {
+        let fg_for_colored = if self.bar_text == Self::default().bar_text {
+            Color::White
+        } else {
+            self.bar_text
+        };
+        match platform {
+            Some(SessionPlatform::ClaudeCode) => (self.bar_claude, fg_for_colored),
+            Some(SessionPlatform::Antigravity) => (self.bar_antigravity, fg_for_colored),
+            None => (self.bar_background, self.bar_text),
+        }
+    }
     pub fn color(&self, role: Role) -> Color {
         match role {
             Role::Family(Family::Opus) => self.opus,
@@ -146,6 +165,8 @@ impl Default for Theme {
             effort: Color::Red,
             dim: Color::DarkGray,
             bar_background: Color::Black,
+            bar_claude: Color::Magenta,
+            bar_antigravity: Color::Blue,
             bar_text: Color::Gray,
         }
     }
