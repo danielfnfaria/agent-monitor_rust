@@ -46,6 +46,8 @@ pub const GAP: usize = 4;
 const MAX_NODE_WIDTH: usize = 34;
 const MAX_SWARM_NODE_WIDTH: usize = 36;
 const MAX_ROOT_WIDTH: usize = 30;
+/// Widest 1-row mascot mark (`[mini] name ● working`).
+const MAX_MARK_MASCOT_WIDTH: usize = 28;
 const MAX_SWARM_ROOT_WIDTH: usize = 34;
 const MIN_ROOT_WIDTH: usize = 12;
 /// Minimum graph area width (in columns) required for side-by-side Session + Swarm panes.
@@ -562,7 +564,7 @@ impl<'a> PaneGraph<'a> {
     /// without stretching into empty trailing whitespace.
     fn natural_mascot_node_width(&self, mascot: MascotKind, stage: Stage, columns: usize) -> usize {
         if stage == Stage::Mark {
-            return 1;
+            return MAX_MARK_MASCOT_WIDTH;
         }
         let mut best = self.stage_min_width(stage);
         for n in &self.nodes {
@@ -669,7 +671,7 @@ impl<'a> PaneGraph<'a> {
             Some(mascot) => self.natural_mascot_node_width(mascot, stage, columns),
             None => self.max_node_width(stage),
         };
-        let node_width = if stage == Stage::Mark {
+        let node_width = if stage == Stage::Mark && self.mascot.is_none() {
             1
         } else if columns == 0 {
             min_width
@@ -1536,6 +1538,147 @@ impl<'a> PaneGraph<'a> {
         }
     }
 
+    /// Rich 1-row mascot mark: `[2-cell mini-mascot] name ● status`, degrading
+    /// with the available width down to the bare mini-mascot.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_mascot_mark(
+        &self,
+        mascot: MascotKind,
+        n: &Node<'_>,
+        label: &str,
+        palette_key: &str,
+        palette: BeePalette,
+        (x, y, w): (usize, usize, usize),
+        screen_y: u16,
+        grid: &mut Grid,
+        highlights: &mut Vec<Highlight>,
+        pixel_cells: &mut Vec<PixelCell>,
+        sprite_placements: &mut Vec<SpritePlacement>,
+    ) {
+        let v = n.v;
+        let tick = self.i.tick;
+        let running = v.state == AgentState::Running;
+        let (status_glyph, status_word, status_color) = worker_status_badge(v.state);
+        let mini = match mascot {
+            MascotKind::Bee => render_mini_bee(
+                BeeKind::Worker {
+                    state: v.state,
+                    tick,
+                },
+                palette,
+            ),
+            MascotKind::Octopus => render_mini_octopus(
+                OctopusKind::Agent {
+                    state: v.state,
+                    tick,
+                },
+                palette,
+            ),
+        };
+        write_sprite_row(grid, pixel_cells, screen_y, x, y, &mini);
+        if x + MINI_BEE_WIDTH <= grid.cols && y < grid.rows {
+            let frame = tick % 2;
+            let variant = match (mascot, v.state) {
+                (MascotKind::Bee, AgentState::Running) if frame == 0 => {
+                    SpriteVariant::MiniWorkerWorking0
+                }
+                (MascotKind::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking1,
+                (MascotKind::Bee, AgentState::Completed) => SpriteVariant::MiniWorkerWaiting,
+                (MascotKind::Bee, AgentState::Interrupted | AgentState::Unknown) => {
+                    SpriteVariant::MiniWorkerStopped
+                }
+                (MascotKind::Octopus, AgentState::Running) if frame == 0 => {
+                    SpriteVariant::MiniOctopusWorking0
+                }
+                (MascotKind::Octopus, AgentState::Running) => SpriteVariant::MiniOctopusWorking1,
+                (MascotKind::Octopus, AgentState::Completed) => SpriteVariant::MiniOctopusWaiting,
+                (MascotKind::Octopus, AgentState::Interrupted | AgentState::Unknown) => {
+                    SpriteVariant::MiniOctopusStopped
+                }
+            };
+            sprite_placements.push(SpritePlacement {
+                col: x as u16,
+                row: screen_y + y as u16,
+                cols: MINI_BEE_WIDTH as u16,
+                rows: 1,
+                sprite: SpriteKey {
+                    variant,
+                    palette: PaletteKey::for_worker(palette_key, v.state),
+                },
+            });
+        }
+        let accent = palette.accent;
+        let name_role = if n.live {
+            Role::Family(Family::from_model(v.model.as_deref()))
+        } else {
+            Role::Dim
+        };
+        let badge_role = if n.live { Role::Running } else { Role::Dim };
+        let glyph = if running && tick % 2 == 1 {
+            "⠿"
+        } else {
+            status_glyph
+        };
+        let text_x = x + MINI_BEE_WIDTH + 1;
+        if w >= 14 {
+            let badge_w = 2 + fixed_width(status_word);
+            let name_w = w - MINI_BEE_WIDTH - 1 - 1 - badge_w;
+            let name = abbreviate(label, name_w);
+            grid.write(text_x, y, &name);
+            let nw = fixed_width(&name);
+            push_highlight(
+                highlights, screen_y, text_x, y, nw, name_role, accent, running,
+            );
+            let bx = text_x + nw + 1;
+            grid.write(bx, y, &format!("{glyph} {status_word}"));
+            push_highlight(
+                highlights,
+                screen_y,
+                bx,
+                y,
+                badge_w,
+                badge_role,
+                status_color,
+                running,
+            );
+        } else if w >= 6 {
+            let reserve = if w >= 8 { 2 } else { 0 };
+            let name = abbreviate(label, w - MINI_BEE_WIDTH - 1 - reserve);
+            grid.write(text_x, y, &name);
+            let nw = fixed_width(&name);
+            push_highlight(
+                highlights, screen_y, text_x, y, nw, name_role, accent, running,
+            );
+            if reserve > 0 {
+                let bx = text_x + nw + 1;
+                grid.write(bx, y, glyph);
+                push_highlight(
+                    highlights,
+                    screen_y,
+                    bx,
+                    y,
+                    1,
+                    badge_role,
+                    status_color,
+                    running,
+                );
+            }
+        } else if w >= 4 {
+            let bx = x + MINI_BEE_WIDTH + 1;
+            grid.write(bx, y, glyph);
+            push_highlight(
+                highlights,
+                screen_y,
+                bx,
+                y,
+                1,
+                badge_role,
+                status_color,
+                running,
+            );
+        }
+    }
+
     /// Renders a single mascot agent node card (Bee worker or Claude Octopus
     /// subagent), or degraded compact/mark form, with its deterministic palette,
     /// pixel-art sprite, and lifecycle state indicators.
@@ -1566,13 +1709,29 @@ impl<'a> PaneGraph<'a> {
         let role_for_node = Role::Family(Family::from_model(v.model.as_deref()));
 
         if stage == Stage::Mark {
-            let glyph = match v.state {
-                AgentState::Running => "■",
-                AgentState::Completed | AgentState::Unknown => "□",
-                AgentState::Interrupted => "×",
-            };
-            grid.write(x, y, glyph);
-            push_highlight(highlights, screen_y, x, y, 1, role_for_node, accent, n.live);
+            if w < MINI_BEE_WIDTH {
+                let glyph = match v.state {
+                    AgentState::Running => "■",
+                    AgentState::Completed | AgentState::Unknown => "□",
+                    AgentState::Interrupted => "×",
+                };
+                grid.write(x, y, glyph);
+                push_highlight(highlights, screen_y, x, y, 1, role_for_node, accent, n.live);
+                return;
+            }
+            self.draw_mascot_mark(
+                mascot,
+                n,
+                &label,
+                palette_key,
+                palette,
+                (x, y, w),
+                screen_y,
+                grid,
+                highlights,
+                pixel_cells,
+                sprite_placements,
+            );
             return;
         }
 
@@ -1672,12 +1831,14 @@ impl<'a> PaneGraph<'a> {
             write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1, &mini);
             if x + 2 + MINI_BEE_WIDTH <= grid.cols && y + 2 <= grid.rows {
                 let variant = match (mascot, v.state) {
-                    (MascotKind::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking,
+                    (MascotKind::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking0,
                     (MascotKind::Bee, AgentState::Completed) => SpriteVariant::MiniWorkerWaiting,
                     (MascotKind::Bee, AgentState::Interrupted | AgentState::Unknown) => {
                         SpriteVariant::MiniWorkerStopped
                     }
-                    (MascotKind::Octopus, AgentState::Running) => SpriteVariant::MiniOctopusWorking,
+                    (MascotKind::Octopus, AgentState::Running) => {
+                        SpriteVariant::MiniOctopusWorking0
+                    }
                     (MascotKind::Octopus, AgentState::Completed) => {
                         SpriteVariant::MiniOctopusWaiting
                     }

@@ -639,7 +639,7 @@ pub fn render_mini_octopus(
                 bg: Some(palette.shade),
             },
         ],
-        OctopusKind::Agent { state, .. } => match state {
+        OctopusKind::Agent { state, tick } => match state {
             AgentState::Running => [
                 SpriteGlyph {
                     ch: '▀',
@@ -647,7 +647,7 @@ pub fn render_mini_octopus(
                     bg: Some(palette.body),
                 },
                 SpriteGlyph {
-                    ch: '▄',
+                    ch: if tick % 2 == 0 { '▄' } else { '▀' },
                     fg: Some(palette.shade),
                     bg: Some(palette.body),
                 },
@@ -695,7 +695,7 @@ pub fn render_mini_bee(kind: BeeKind, palette: BeePalette) -> [SpriteGlyph; MINI
                 bg: Some(palette.stripe),
             },
         ],
-        BeeKind::Worker { state, .. } => match state {
+        BeeKind::Worker { state, tick } => match state {
             AgentState::Running => [
                 SpriteGlyph {
                     ch: '▀',
@@ -703,7 +703,7 @@ pub fn render_mini_bee(kind: BeeKind, palette: BeePalette) -> [SpriteGlyph; MINI
                     bg: Some(palette.body),
                 },
                 SpriteGlyph {
-                    ch: '▀',
+                    ch: if tick % 2 == 0 { '▀' } else { '▄' },
                     fg: Some(WING_LIGHT),
                     bg: Some(palette.stripe),
                 },
@@ -775,6 +775,9 @@ const CLOUD_WING_1: [u8; 4] = [0xE2, 0xEE, 0xFF, 0xE2];
 const CLOUD_WING_2: [u8; 4] = [0xB8, 0xD0, 0xF0, 0xD0];
 const CLOUD_WING_3: [u8; 4] = [0x8D, 0xA8, 0xCC, 0xBC];
 
+/// Per-palette Kitty ID stride; must exceed every `SpriteVariant::slot_index`.
+pub const SPRITE_VARIANT_STRIDE: u32 = 32;
+
 /// Specific mascot animation/pose variant for HD terminal graphics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpriteVariant {
@@ -786,7 +789,8 @@ pub enum SpriteVariant {
     WorkerWaiting,
     WorkerStopped,
     MiniQueen,
-    MiniWorkerWorking,
+    MiniWorkerWorking0,
+    MiniWorkerWorking1,
     MiniWorkerWaiting,
     MiniWorkerStopped,
     OctopusLeadWorking0,
@@ -797,13 +801,14 @@ pub enum SpriteVariant {
     OctopusAgentWaiting,
     OctopusAgentStopped,
     MiniOctopusLead,
-    MiniOctopusWorking,
+    MiniOctopusWorking0,
+    MiniOctopusWorking1,
     MiniOctopusWaiting,
     MiniOctopusStopped,
 }
 
 impl SpriteVariant {
-    /// Stable slot index (`0..22`) used to derive collision-free Kitty image IDs.
+    /// Stable slot index (`0..24`, strictly below [`SPRITE_VARIANT_STRIDE`]) used to derive collision-free Kitty image IDs.
     pub const fn slot_index(self) -> u32 {
         match self {
             Self::QueenWorking0 => 0,
@@ -814,7 +819,7 @@ impl SpriteVariant {
             Self::WorkerWaiting => 5,
             Self::WorkerStopped => 6,
             Self::MiniQueen => 7,
-            Self::MiniWorkerWorking => 8,
+            Self::MiniWorkerWorking0 => 8,
             Self::MiniWorkerWaiting => 9,
             Self::MiniWorkerStopped => 10,
             Self::OctopusLeadWorking0 => 11,
@@ -825,9 +830,11 @@ impl SpriteVariant {
             Self::OctopusAgentWaiting => 16,
             Self::OctopusAgentStopped => 17,
             Self::MiniOctopusLead => 18,
-            Self::MiniOctopusWorking => 19,
+            Self::MiniOctopusWorking0 => 19,
             Self::MiniOctopusWaiting => 20,
             Self::MiniOctopusStopped => 21,
+            Self::MiniWorkerWorking1 => 22,
+            Self::MiniOctopusWorking1 => 23,
         }
     }
 
@@ -835,16 +842,20 @@ impl SpriteVariant {
         matches!(
             self,
             Self::MiniQueen
-                | Self::MiniWorkerWorking
+                | Self::MiniWorkerWorking0
+                | Self::MiniWorkerWorking1
                 | Self::MiniWorkerWaiting
                 | Self::MiniWorkerStopped
                 | Self::MiniOctopusLead
-                | Self::MiniOctopusWorking
+                | Self::MiniOctopusWorking0
+                | Self::MiniOctopusWorking1
                 | Self::MiniOctopusWaiting
                 | Self::MiniOctopusStopped
         )
     }
 }
+
+const _: () = assert!(SpriteVariant::MiniOctopusWorking1.slot_index() < SPRITE_VARIANT_STRIDE);
 
 /// Lifecycle brightness/saturation modifier for a worker palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1218,6 +1229,17 @@ mod hd_grids {
         [O, O, O, O, O, O, O, O],
     ];
 
+    pub(super) const HD_MINI_WORKER_WORKING_1: MiniHdGrid = [
+        [O, L, O, L, O, O, W0, W1],
+        [O, O, S, O, S, O, W1, W2],
+        [O, S, L, L, S, B, S, O],
+        [S, L, G, E, S, B, S, O],
+        [S, B, R, B, S, D, S, S],
+        [O, S, D, D, S, S, O, O],
+        [O, O, S, O, S, O, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
     pub(super) const HD_MINI_WORKER_WAITING: MiniHdGrid = [
         [Z, Z, Z, O, O, O, O, O],
         [O, Z, O, O, L, O, O, O],
@@ -1373,6 +1395,17 @@ mod hd_grids {
         [O, S, O, S, O, S, O, O],
     ];
 
+    pub(super) const HD_MINI_OCTOPUS_WORKING_1: MiniHdGrid = [
+        [O, O, O, O, O, O, O, O],
+        [O, O, S, L, L, B, S, O],
+        [O, S, L, L, B, B, D, S],
+        [O, S, L, G, B, E, D, S],
+        [O, S, R, B, B, B, R, S],
+        [O, O, S, B, D, D, S, O],
+        [S, L, S, B, S, L, S, O],
+        [S, O, S, O, S, O, S, O],
+    ];
+
     pub(super) const HD_MINI_OCTOPUS_WAITING: MiniHdGrid = [
         [Z, Z, Z, O, O, O, O, O],
         [O, Z, O, S, L, B, S, O],
@@ -1461,8 +1494,11 @@ pub fn rasterize_sprite_rgba(key: SpriteKey) -> RasterizedSprite {
             upscale_nearest(&hd_grids::HD_WORKER_STOPPED, palette, muted_wing)
         }
         SpriteVariant::MiniQueen => upscale_nearest(&hd_grids::HD_MINI_QUEEN, palette, muted_wing),
-        SpriteVariant::MiniWorkerWorking => {
+        SpriteVariant::MiniWorkerWorking0 => {
             upscale_nearest(&hd_grids::HD_MINI_WORKER_WORKING, palette, muted_wing)
+        }
+        SpriteVariant::MiniWorkerWorking1 => {
+            upscale_nearest(&hd_grids::HD_MINI_WORKER_WORKING_1, palette, muted_wing)
         }
         SpriteVariant::MiniWorkerWaiting => {
             upscale_nearest(&hd_grids::HD_MINI_WORKER_WAITING, palette, muted_wing)
@@ -1494,8 +1530,11 @@ pub fn rasterize_sprite_rgba(key: SpriteKey) -> RasterizedSprite {
         SpriteVariant::MiniOctopusLead => {
             upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_LEAD, palette, false)
         }
-        SpriteVariant::MiniOctopusWorking => {
+        SpriteVariant::MiniOctopusWorking0 => {
             upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_WORKING, palette, false)
+        }
+        SpriteVariant::MiniOctopusWorking1 => {
+            upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_WORKING_1, palette, false)
         }
         SpriteVariant::MiniOctopusWaiting => {
             upscale_nearest(&hd_grids::HD_MINI_OCTOPUS_WAITING, palette, false)
@@ -1684,7 +1723,8 @@ mod tests {
             SpriteVariant::WorkerWaiting,
             SpriteVariant::WorkerStopped,
             SpriteVariant::MiniQueen,
-            SpriteVariant::MiniWorkerWorking,
+            SpriteVariant::MiniWorkerWorking0,
+            SpriteVariant::MiniWorkerWorking1,
             SpriteVariant::MiniWorkerWaiting,
             SpriteVariant::MiniWorkerStopped,
             SpriteVariant::OctopusLeadWorking0,
@@ -1695,7 +1735,8 @@ mod tests {
             SpriteVariant::OctopusAgentWaiting,
             SpriteVariant::OctopusAgentStopped,
             SpriteVariant::MiniOctopusLead,
-            SpriteVariant::MiniOctopusWorking,
+            SpriteVariant::MiniOctopusWorking0,
+            SpriteVariant::MiniOctopusWorking1,
             SpriteVariant::MiniOctopusWaiting,
             SpriteVariant::MiniOctopusStopped,
         ];
@@ -1707,14 +1748,14 @@ mod tests {
             ] {
                 let p = PaletteKey::Worker { index: idx, tone };
                 for v in variants {
-                    let id = p.slot_index() * 32 + v.slot_index();
+                    let id = p.slot_index() * SPRITE_VARIANT_STRIDE + v.slot_index();
                     assert!(seen.insert(id), "duplicate slot id {id}");
                 }
             }
         }
         for p in [PaletteKey::Queen, PaletteKey::ClaudeLead] {
             for v in variants {
-                let id = p.slot_index() * 32 + v.slot_index();
+                let id = p.slot_index() * SPRITE_VARIANT_STRIDE + v.slot_index();
                 assert!(seen.insert(id), "duplicate lead slot id {id}");
             }
         }
@@ -1773,7 +1814,8 @@ mod tests {
 
         for variant in [
             SpriteVariant::MiniOctopusLead,
-            SpriteVariant::MiniOctopusWorking,
+            SpriteVariant::MiniOctopusWorking0,
+            SpriteVariant::MiniOctopusWorking1,
             SpriteVariant::MiniOctopusWaiting,
             SpriteVariant::MiniOctopusStopped,
         ] {

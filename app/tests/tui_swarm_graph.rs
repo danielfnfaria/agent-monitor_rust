@@ -1675,12 +1675,14 @@ fn sprite_placements_track_variants_dual_pane_offsets_stages_and_gfx_suppression
             .all(|p| p.sprite.palette == PaletteKey::Queen)
     );
     let f_mark = layout_with_stage(&idle_snap, 140, 30, Some(Stage::Mark));
+    // Mascot-mode marks carry a 2x1 mini worker sprite each (rich 1-row marks).
     assert!(
         f_mark
             .graph
             .sprite_placements
             .iter()
-            .all(|p| p.sprite.palette == PaletteKey::Queen)
+            .filter(|p| p.sprite.palette != PaletteKey::Queen)
+            .all(|p| p.cols == MINI_BEE_WIDTH as u16 && p.rows == 1 && p.sprite.variant.is_mini())
     );
 
     // 4. draw_with_gfx(..., true) clears placement cells to space `' '` so half-blocks never bleed.
@@ -2016,7 +2018,8 @@ fn claude_octopus_sprites_have_unique_kitty_ids_and_clean_narrow_degradation() {
         SpriteVariant::WorkerWaiting,
         SpriteVariant::WorkerStopped,
         SpriteVariant::MiniQueen,
-        SpriteVariant::MiniWorkerWorking,
+        SpriteVariant::MiniWorkerWorking0,
+        SpriteVariant::MiniWorkerWorking1,
         SpriteVariant::MiniWorkerWaiting,
         SpriteVariant::MiniWorkerStopped,
         SpriteVariant::OctopusLeadWorking0,
@@ -2027,7 +2030,8 @@ fn claude_octopus_sprites_have_unique_kitty_ids_and_clean_narrow_degradation() {
         SpriteVariant::OctopusAgentWaiting,
         SpriteVariant::OctopusAgentStopped,
         SpriteVariant::MiniOctopusLead,
-        SpriteVariant::MiniOctopusWorking,
+        SpriteVariant::MiniOctopusWorking0,
+        SpriteVariant::MiniOctopusWorking1,
         SpriteVariant::MiniOctopusWaiting,
         SpriteVariant::MiniOctopusStopped,
     ];
@@ -2117,6 +2121,288 @@ fn claude_octopus_sprites_have_unique_kitty_ids_and_clean_narrow_degradation() {
         for r in 0..sp.rows {
             for c in 0..sp.cols {
                 assert_eq!(buf[(sp.col + c, sp.row + r)].symbol(), " ");
+            }
+        }
+    }
+}
+
+const MARK_NAMES: [&str; 9] = [
+    "cli-dev",
+    "discovery-dev",
+    "monitor",
+    "tree-dev",
+    "ui-dev",
+    "align-dev",
+    "docs-dev",
+    "qa-dev",
+    "scout",
+];
+
+fn nine_worker_snapshot(claude: bool, tick: u64) -> Snapshot {
+    let specs: Vec<NodeSpec<'_>> = MARK_NAMES
+        .iter()
+        .enumerate()
+        .map(|(k, name)| NodeSpec {
+            id: ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"][k],
+            parent: None,
+            kind: Some(if claude { name } else { "swarm" }),
+            description: Some(name),
+            model: Some(if claude {
+                "claude-opus-4-5"
+            } else {
+                "gemini-4-neon-high"
+            }),
+            state: if claude || k == 1 || k == 3 {
+                WorkerState::Working
+            } else {
+                WorkerState::Waiting
+            },
+        })
+        .collect();
+    let mut snap = if claude {
+        claude_snapshot(true, None, &specs, Vec::new())
+    } else {
+        build_snapshot(
+            Some(SessionPlatform::Antigravity),
+            true,
+            None,
+            &specs,
+            Vec::new(),
+        )
+    };
+    snap.tick = tick;
+    snap
+}
+
+fn assert_rich_marks(claude: bool) {
+    let working = if claude {
+        [
+            SpriteVariant::MiniOctopusWorking0,
+            SpriteVariant::MiniOctopusWorking1,
+        ]
+    } else {
+        [
+            SpriteVariant::MiniWorkerWorking0,
+            SpriteVariant::MiniWorkerWorking1,
+        ]
+    };
+    let waiting = if claude {
+        SpriteVariant::MiniOctopusWaiting
+    } else {
+        SpriteVariant::MiniWorkerWaiting
+    };
+    for tick in [0u64, 1] {
+        let snap = nine_worker_snapshot(claude, tick);
+        let frame = layout_with_stage(&snap, 100, 30, Some(Stage::Mark));
+        assert_frame_geometry(&frame);
+        let block = frame.block(Region::Graph).expect("graph");
+        let mut running = 0;
+        let mut sleeping = 0;
+        for name in MARK_NAMES {
+            let (idx, line) = block
+                .lines
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.contains(name))
+                .unwrap_or_else(|| panic!("{name} missing:\n{}", block.lines.join("\n")));
+            let row = block.area.y + idx as u16;
+            let sp = frame
+                .graph
+                .sprite_placements
+                .iter()
+                .find(|p| {
+                    p.row == row
+                        && !matches!(p.sprite.palette, PaletteKey::Queen | PaletteKey::ClaudeLead)
+                })
+                .unwrap_or_else(|| panic!("no sprite for {name}"));
+            assert_eq!((sp.cols, sp.rows), (2, 1));
+            let sx = (sp.col - block.area.x) as usize;
+            let after = slice_cells(line, sx + 2, 40);
+            assert!(
+                after.trim_start().starts_with(name),
+                "name clipped/overlapped: {after:?}"
+            );
+            let is_working = claude || name == "discovery-dev" || name == "tree-dev";
+            if is_working {
+                assert_eq!(sp.sprite.variant, working[tick as usize % 2]);
+                assert!(line.contains("working"), "{line:?}");
+                running += 1;
+            } else {
+                assert_eq!(sp.sprite.variant, waiting);
+                assert!(line.contains("waiting"), "{line:?}");
+                sleeping += 1;
+            }
+        }
+        assert_eq!((running, sleeping), if claude { (9, 0) } else { (2, 7) });
+    }
+}
+
+#[test]
+fn nine_antigravity_workers_render_rich_one_row_marks() {
+    assert_rich_marks(false);
+}
+
+#[test]
+fn nine_claude_agents_render_rich_one_row_octopus_marks() {
+    assert_rich_marks(true);
+}
+
+#[test]
+fn rich_mark_never_overflows_at_any_width() {
+    for claude in [false, true] {
+        for w in 1..=60u16 {
+            for h in [1u16, 3, 10] {
+                let snap = nine_worker_snapshot(claude, 1);
+                let frame = layout_with_stage(&snap, w, h, Some(Stage::Mark));
+                assert_frame_geometry(&frame);
+                let _ = drawn_buffer(&frame);
+            }
+        }
+    }
+}
+
+#[test]
+fn real_claude_code_fixture_end_to_end_octopus_dual_view_and_dense_marks() {
+    use app::auto_discovery::detect_with_root;
+    use app::discovery::SourceChoice;
+    use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL, now};
+    use app::translation::SourceKind;
+    use app::tui::term_gfx::{GfxSession, GraphicsProtocol};
+    use common::{
+        TempDir, agent_meta, agent_transcript, agents_dir, copy_session, mtime_ago, rewrite_meta,
+    };
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    let tmp = TempDir::new();
+    let transcript = copy_session(&tmp, "session_basic");
+    let root = tmp.path().join("claude");
+    // Grow the fixture to 9 subagents (copies of the real one), 2 running + 7 finished.
+    let template = "a1b2c3d4e5f607182";
+    let names = MARK_NAMES;
+    for (k, name) in names.iter().enumerate() {
+        let id = if k == 0 {
+            template.to_owned()
+        } else {
+            format!("a0000000000000{k:03}")
+        };
+        if k != 0 {
+            std::fs::copy(
+                agent_transcript(&transcript, template),
+                agent_transcript(&transcript, &id),
+            )
+            .expect("copy agent transcript");
+            std::fs::copy(
+                agent_meta(&transcript, template),
+                agent_meta(&transcript, &id),
+            )
+            .expect("copy agent meta");
+        }
+        let running = k == 1 || k == 3;
+        rewrite_meta(&transcript, &id, |v| {
+            v["description"] = (*name).into();
+            v["agentType"] = (*name).into();
+            v["finished"] = (!running).into();
+        });
+        mtime_ago(
+            &agent_transcript(&transcript, &id),
+            if running { 1 } else { 2 },
+        );
+    }
+    let _ = agents_dir(&transcript);
+    mtime_ago(&transcript, 1);
+
+    let staleness = STALENESS_INTERVAL
+        .to_std()
+        .unwrap_or(Duration::from_secs(300));
+    let detection = detect_with_root(
+        &root,
+        SourceChoice::Auto,
+        Path::new("/Users/dev/proj-demo"),
+        None,
+        SystemTime::now(),
+        staleness,
+    )
+    .expect("detect claude session");
+    assert!(detection.active);
+    assert_eq!(detection.chosen.source, SourceKind::Claude);
+
+    let (_poller, observer) = Observer::start_for_session(
+        &detection.chosen,
+        Duration::from_millis(50),
+        STALENESS_INTERVAL,
+        DEFAULT_LOG_CAP,
+    )
+    .expect("start observer");
+    let mut snap =
+        Snapshot::from_observer(&observer, Theme::default(), View::default(), now(), None);
+    assert_eq!(snap.session.platform, Some(SessionPlatform::ClaudeCode));
+    assert_eq!(active_mascot(&snap), Some(MascotKind::Octopus));
+    assert!(snap.tree.agents().count() >= 2);
+
+    // Dual view: main session | claude ♛ + Octopus subagent cards with sprites.
+    let frame = layout(&snap, 160, 50);
+    assert_frame_geometry(&frame);
+    let text = frame.text(Region::Graph);
+    assert!(text.contains("main session"), "{text}");
+    assert!(text.contains(" │ ") || text.contains('│'), "{text}");
+    assert!(text.contains("claude ♛"), "{text}");
+    let variants: Vec<SpriteVariant> = frame
+        .graph
+        .sprite_placements
+        .iter()
+        .map(|p| p.sprite.variant)
+        .collect();
+    assert!(variants.iter().any(|v| matches!(
+        v,
+        SpriteVariant::OctopusLeadWorking0
+            | SpriteVariant::OctopusLeadWorking1
+            | SpriteVariant::OctopusLeadWaiting
+    )));
+    assert!(variants.iter().any(|v| matches!(
+        v,
+        SpriteVariant::OctopusAgentWorking0 | SpriteVariant::OctopusAgentWorking1
+    )));
+
+    // Dense 1-row marks on the real pipeline, both animation frames.
+    for tick in [0u64, 1] {
+        snap.tick = tick;
+        let dense = layout_with_stage(&snap, 100, 30, Some(Stage::Mark));
+        assert_frame_geometry(&dense);
+        let want = if tick == 0 {
+            SpriteVariant::MiniOctopusWorking0
+        } else {
+            SpriteVariant::MiniOctopusWorking1
+        };
+        assert!(
+            dense
+                .graph
+                .sprite_placements
+                .iter()
+                .any(|p| p.sprite.variant == want),
+            "tick {tick}: {:?}",
+            dense.graph.sprite_placements
+        );
+        let gtext = dense.text(Region::Graph);
+        assert!(
+            gtext.contains("discovery-dev") && gtext.contains("tree-dev"),
+            "{gtext}"
+        );
+        assert!(gtext.contains("working"), "{gtext}");
+    }
+
+    // Both graphics protocols accept the frame placements.
+    for protocol in [GraphicsProtocol::Kitty, GraphicsProtocol::ITerm2] {
+        let mut gfx = GfxSession::with_protocol(Vec::<u8>::new(), Some(protocol));
+        gfx.sync((frame.width, frame.height), &frame.graph.sprite_placements)
+            .expect("sync");
+        assert!(!gfx.writer().is_empty());
+        let mut term = Terminal::new(TestBackend::new(frame.width, frame.height)).expect("term");
+        term.draw(|tf| draw_with_gfx(tf, &frame, true))
+            .expect("draw");
+        for sp in &frame.graph.sprite_placements {
+            for c in 0..sp.cols {
+                assert_eq!(term.backend().buffer()[(sp.col + c, sp.row)].symbol(), " ");
             }
         }
     }

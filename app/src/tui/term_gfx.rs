@@ -5,7 +5,7 @@
 //! `tmux`/`screen`, or on `TERM=dumb`, allowing seamless fallback to Unicode
 //! half-block pixel sprites.
 
-use super::swarm_art::{SpriteKey, SpritePlacement, rasterize_sprite_rgba};
+use super::swarm_art::{SPRITE_VARIANT_STRIDE, SpriteKey, SpritePlacement, rasterize_sprite_rgba};
 use super::terminal::mark_kitty_gfx_active;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
@@ -237,7 +237,9 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// Deterministic Kitty Graphics Protocol image ID (`>= 100_000`) for a sprite key.
 pub const fn kitty_image_id(key: SpriteKey) -> u32 {
-    KITTY_IMAGE_ID_BASE + key.palette.slot_index() * 32 + key.variant.slot_index()
+    KITTY_IMAGE_ID_BASE
+        + key.palette.slot_index() * SPRITE_VARIANT_STRIDE
+        + key.variant.slot_index()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
