@@ -16,6 +16,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
 pub struct Poller {
     reader: IncrementalReader,
     interval: Duration,
+    /// When `true` (SQLite-backed OpenCode sessions), the `Observer` drives
+    /// incremental reads directly from the database rather than line-reading a
+    /// `.jsonl` file.
+    external_source: bool,
 }
 
 impl Poller {
@@ -32,7 +36,28 @@ impl Poller {
     ) -> io::Result<(Self, Round)> {
         let mut reader = IncrementalReader::with_translator(path, translator);
         let history = reader.read_new()?;
-        Ok((Self { reader, interval }, history))
+        Ok((
+            Self {
+                reader,
+                interval,
+                external_source: false,
+            },
+            history,
+        ))
+    }
+
+    /// Creates a timer-driven poller for non-JSONL sources (e.g. OpenCode SQLite)
+    /// whose [`crate::observer::Observer`] performs incremental reads itself.
+    pub fn start_external(path: impl Into<PathBuf>, interval: Duration) -> (Self, Round) {
+        let reader = IncrementalReader::new(path);
+        (
+            Self {
+                reader,
+                interval,
+                external_source: true,
+            },
+            Round::default(),
+        )
     }
 
     pub fn interval(&self) -> Duration {
@@ -45,6 +70,9 @@ impl Poller {
 
     /// One polling round, without waiting.
     pub fn poll(&mut self) -> io::Result<Round> {
+        if self.external_source {
+            return Ok(Round::default());
+        }
         self.reader.read_new()
     }
 

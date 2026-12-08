@@ -88,6 +88,7 @@ fn run_in(transcript: &Path, script: Vec<(u64, Touch)>) -> (Outcome, String) {
             frame_rate: 4,
             theme: Theme::default(),
             config_warnings: Vec::new(),
+            initial_view: app::tui::layout::View::default(),
         },
     )
     .expect("loop without error");

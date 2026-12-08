@@ -11,7 +11,9 @@ use crate::translation::antigravity::{
     AntigravityContext, AntigravitySignal, AntigravityTranslator,
 };
 use chrono::{DateTime, Utc};
-use domain::{Event, MessageId, SessionColor, SessionId, SessionPlatform, Tokens, ToolUseId};
+use domain::{
+    AgentId, Event, MessageId, SessionColor, SessionId, SessionPlatform, Tokens, ToolUseId,
+};
 use serde_json::Value;
 
 /// Which session transcript format is being read.
@@ -20,6 +22,7 @@ pub enum SourceKind {
     #[default]
     Claude,
     Antigravity,
+    OpenCode,
 }
 
 /// Format-dispatched stateful translator used by [`crate::reader::IncrementalReader`].
@@ -148,6 +151,10 @@ fn translate_value(value: &Value) -> Translation {
         "assistant" => translate_assistant(value),
         "system" => translate_system(value),
         "agent-color" => translate_color(value),
+        "custom-title" => translate_title(value, "customTitle", true),
+        "agent-name" => translate_title(value, "agentName", true),
+        "ai-title" => translate_title(value, "aiTitle", false),
+        "queue-operation" => translate_queue_operation(value),
         _ => Translation::UnknownType,
     }
 }
@@ -165,6 +172,109 @@ fn translate_color(value: &Value) -> Translation {
         }),
         _ => Translation::UnknownType,
     }
+}
+
+/// Session title line (`custom-title` / `agent-name` for explicit `/rename`,
+/// `ai-title` for automatic title). Without a non-empty textual title field and
+/// `sessionId` it stays counted as unrecognized.
+fn translate_title(value: &Value, field: &str, explicit: bool) -> Translation {
+    match (
+        optional_text(value, "sessionId"),
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(session), Some(title)) => Translation::Recognized(Event::SessionTitle {
+            session: SessionId::new(session),
+            title: title.to_owned(),
+            explicit,
+        }),
+        _ => Translation::UnknownType,
+    }
+}
+
+/// Classifies a Claude Code subagent terminal status into `Some(interrupted)`.
+///
+/// Non-terminal or unknown statuses (such as `"async_launched"`, `"teammate_spawned"`,
+/// `"running"`, or redacted `"<elided>"`) return `None`.
+fn classify_terminal_status(status: &str) -> Option<bool> {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "completed" => Some(false),
+        "failed" | "error" | "cancelled" | "canceled" | "aborted" | "stopped" | "killed"
+        | "interrupted" => Some(true),
+        _ => None,
+    }
+}
+
+/// Extracts the trimmed non-empty text inside `<tag>...</tag>` from `block`.
+fn extract_xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let rest = &block[start..];
+    let end = rest.find(&close)?;
+    let value = rest[..end].trim();
+    if value.is_empty() { None } else { Some(value) }
+}
+
+/// Parses a Claude Code `<task-notification>` payload emitted when a background
+/// subagent finishes or stops.
+///
+/// Requires the payload to start with `<task-notification>` (after optional
+/// leading whitespace), carry a recognized terminal `<status>`, and identify
+/// the subagent via `<task-id>` and/or `<tool-use-id>`. Only searches the
+/// notification header (before `<result>`) so free-form output inside `<result>`
+/// cannot spoof metadata tags.
+fn parse_task_notification(text: &str) -> Option<(Option<AgentId>, Option<ToolUseId>, bool)> {
+    const OPEN: &str = "<task-notification>";
+    const CLOSE: &str = "</task-notification>";
+    let trimmed = text.trim_start();
+    let after_open = trimmed.strip_prefix(OPEN)?;
+    let block = match after_open.find(CLOSE) {
+        Some(end) => &after_open[..end],
+        None => after_open,
+    };
+    let header = match block.find("<result>") {
+        Some(idx) => &block[..idx],
+        None => block,
+    };
+    let status = extract_xml_tag(header, "status")?;
+    let interrupted = classify_terminal_status(status)?;
+    let agent = extract_xml_tag(header, "task-id").map(AgentId::new);
+    let tool_use = extract_xml_tag(header, "tool-use-id").map(ToolUseId::new);
+    if agent.is_none() && tool_use.is_none() {
+        return None;
+    }
+    Some((agent, tool_use, interrupted))
+}
+
+/// `queue-operation` line (Claude Code background subagent completion queue).
+///
+/// Only `operation: "enqueue"` carrying a valid `<task-notification>` with a
+/// terminal `<status>` and `<task-id>`/`<tool-use-id>` is translated into
+/// `Event::SubagentEnd`. Other queue operations (and redacted/non-notification
+/// payloads) remain `Translation::UnknownType`.
+fn translate_queue_operation(value: &Value) -> Translation {
+    if value.get("operation").and_then(Value::as_str) != Some("enqueue") {
+        return Translation::UnknownType;
+    }
+    let (Some(timestamp), Some(text)) = (
+        timestamp_of(value),
+        value.get("content").and_then(content_text),
+    ) else {
+        return Translation::UnknownType;
+    };
+    let Some((agent, tool_use, interrupted)) = parse_task_notification(&text) else {
+        return Translation::UnknownType;
+    };
+    Translation::Recognized(Event::SubagentEnd {
+        timestamp,
+        tool_use,
+        agent,
+        interrupted,
+    })
 }
 
 /// Instant of the line. Requires a timezone (RFC 3339): a timestamp without a
@@ -223,6 +333,14 @@ fn translate_user(value: &Value) -> Translation {
         return Translation::Malformed;
     };
     if let Value::String(text) = content {
+        if let Some((agent, tool_use, interrupted)) = parse_task_notification(text) {
+            return Translation::Recognized(Event::SubagentEnd {
+                timestamp,
+                tool_use,
+                agent,
+                interrupted,
+            });
+        }
         return Translation::Recognized(Event::UserPrompt {
             timestamp,
             summary: summarize(text),
@@ -239,16 +357,41 @@ fn translate_user(value: &Value) -> Translation {
             return Translation::Malformed;
         };
         let tool_use = ToolUseId::new(id);
-        // A synchronous agent returns the result with `agentId` and a completed status.
-        let agent_completed = value.get("toolUseResult").is_some_and(|r| {
-            r.get("agentId").is_some()
-                && r.get("status").and_then(Value::as_str) == Some("completed")
-        });
-        if agent_completed {
-            return Translation::Recognized(Event::SubagentEnd {
-                timestamp,
-                tool_use,
-            });
+        // A synchronous subagent returns a `tool_result` whose `toolUseResult`
+        // identifies `agentId` with a terminal status (or error/interruption).
+        // Async launches (`isAsync: true` or `status: "async_launched"`) are
+        // launch acknowledgements and stay `ToolResult`.
+        if let Some(r) = value.get("toolUseResult") {
+            let is_async_launch = r.get("isAsync").and_then(Value::as_bool) == Some(true)
+                || r.get("status").and_then(Value::as_str) == Some("async_launched");
+            let agent_id = r
+                .get("agentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if !is_async_launch {
+                if let Some(agent_id) = agent_id {
+                    let is_err = block.get("is_error").and_then(Value::as_bool) == Some(true)
+                        || r.get("interrupted").and_then(Value::as_bool) == Some(true);
+                    let status = r
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .and_then(classify_terminal_status);
+                    let terminal = match status {
+                        Some(interrupted) => Some(interrupted || is_err),
+                        None if is_err => Some(true),
+                        None => None,
+                    };
+                    if let Some(interrupted) = terminal {
+                        return Translation::Recognized(Event::SubagentEnd {
+                            timestamp,
+                            tool_use: Some(tool_use),
+                            agent: Some(AgentId::new(agent_id)),
+                            interrupted,
+                        });
+                    }
+                }
+            }
         }
         let body = block
             .get("content")
@@ -261,12 +404,34 @@ fn translate_user(value: &Value) -> Translation {
         });
     }
     match content_text(content) {
-        Some(text) => Translation::Recognized(Event::UserPrompt {
-            timestamp,
-            summary: summarize(&text),
-        }),
+        Some(text) => {
+            if let Some((agent, tool_use, interrupted)) = parse_task_notification(&text) {
+                return Translation::Recognized(Event::SubagentEnd {
+                    timestamp,
+                    tool_use,
+                    agent,
+                    interrupted,
+                });
+            }
+            Translation::Recognized(Event::UserPrompt {
+                timestamp,
+                summary: summarize(&text),
+            })
+        }
         None => Translation::UnknownType,
     }
+}
+
+/// Filters out empty strings and synthetic markers (such as `"<synthetic>"`).
+fn real_model(value: Option<String>) -> Option<String> {
+    value.and_then(|m| {
+        let trimmed = m.trim();
+        if trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>')) {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 fn translate_assistant(value: &Value) -> Translation {
@@ -276,6 +441,9 @@ fn translate_assistant(value: &Value) -> Translation {
     let Some(blocks) = message.get("content").and_then(Value::as_array) else {
         return Translation::Malformed;
     };
+    let msg_model = real_model(
+        optional_text(message, "model").or_else(|| optional_text(value, "requestedModel")),
+    );
     // Each line records one block; if there is a tool use, it defines the event.
     let use_block = blocks
         .iter()
@@ -308,6 +476,7 @@ fn translate_assistant(value: &Value) -> Translation {
             tool_use,
             name: name.to_owned(),
             argument: block.get("input").and_then(tool_argument),
+            model: msg_model,
             message: message_id,
             tokens: usage,
         });
@@ -316,9 +485,9 @@ fn translate_assistant(value: &Value) -> Translation {
     let effort = optional_text(value, "perTurnEffort").or_else(|| optional_text(value, "effort"));
     Translation::Recognized(Event::AssistantTurn {
         timestamp,
-        model: optional_text(message, "model").or_else(|| optional_text(value, "requestedModel")),
+        model: msg_model,
         effort,
-        advisor: optional_text(value, "advisorModel"),
+        advisor: real_model(optional_text(value, "advisorModel")),
         message: message_id(message),
         tokens: message.get("usage").and_then(tokens),
     })
@@ -428,6 +597,7 @@ mod tests {
                     tool_use: ToolUseId::new("toolu_1"),
                     name: "Bash".into(),
                     argument: None,
+                    model: None,
                     message: None,
                     tokens: None,
                 },
@@ -461,7 +631,9 @@ mod tests {
                   "message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"done"}]}}),
                 Event::SubagentEnd {
                     timestamp: t(6),
-                    tool_use: ToolUseId::new("toolu_2"),
+                    tool_use: Some(ToolUseId::new("toolu_2")),
+                    agent: Some(AgentId::new("a1")),
+                    interrupted: false,
                 },
             ),
             (
@@ -635,5 +807,176 @@ mod tests {
             assert!(t.feed(line).is_empty());
             assert_eq!((t.unrecognized, t.malformed), (1, 0), "{line}");
         }
+    }
+
+    #[test]
+    fn sync_subagent_tool_result_distinguishes_terminal_states_and_async_launch() {
+        // Failed / interrupted / errored synchronous subagent results become SubagentEnd { interrupted: true }.
+        let failed = json!({
+            "type": "user",
+            "timestamp": ts(10),
+            "toolUseResult": {"agentId": "a_fail", "status": "failed"},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_f", "content": "boom"}]}
+        });
+        assert_eq!(
+            translate_line(&failed.to_string()),
+            Translation::Recognized(Event::SubagentEnd {
+                timestamp: t(10),
+                tool_use: Some(ToolUseId::new("toolu_f")),
+                agent: Some(AgentId::new("a_fail")),
+                interrupted: true,
+            })
+        );
+
+        let interrupted = json!({
+            "type": "user",
+            "timestamp": ts(11),
+            "toolUseResult": {"agentId": "a_int", "interrupted": true},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_i", "content": "stopped"}]}
+        });
+        assert_eq!(
+            translate_line(&interrupted.to_string()),
+            Translation::Recognized(Event::SubagentEnd {
+                timestamp: t(11),
+                tool_use: Some(ToolUseId::new("toolu_i")),
+                agent: Some(AgentId::new("a_int")),
+                interrupted: true,
+            })
+        );
+
+        let block_error = json!({
+            "type": "user",
+            "timestamp": ts(12),
+            "toolUseResult": {"agentId": "a_err"},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_e", "is_error": true, "content": "err"}]}
+        });
+        assert_eq!(
+            translate_line(&block_error.to_string()),
+            Translation::Recognized(Event::SubagentEnd {
+                timestamp: t(12),
+                tool_use: Some(ToolUseId::new("toolu_e")),
+                agent: Some(AgentId::new("a_err")),
+                interrupted: true,
+            })
+        );
+
+        // Async launch acknowledgement MUST remain ToolResult (not SubagentEnd).
+        let async_launch = json!({
+            "type": "user",
+            "timestamp": ts(13),
+            "toolUseResult": {"isAsync": true, "status": "async_launched", "agentId": "a_bg"},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_bg", "content": "launched"}]}
+        });
+        assert_eq!(
+            translate_line(&async_launch.to_string()),
+            Translation::Recognized(Event::ToolResult {
+                timestamp: t(13),
+                tool_use: ToolUseId::new("toolu_bg"),
+                summary: "launched".into(),
+            })
+        );
+
+        // Teammate spawn acknowledgement MUST remain ToolResult.
+        let teammate_spawn = json!({
+            "type": "user",
+            "timestamp": ts(14),
+            "toolUseResult": {"status": "teammate_spawned", "agentId": "a_team"},
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_team", "content": "spawned"}]}
+        });
+        assert_eq!(
+            translate_line(&teammate_spawn.to_string()),
+            Translation::Recognized(Event::ToolResult {
+                timestamp: t(14),
+                tool_use: ToolUseId::new("toolu_team"),
+                summary: "spawned".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn task_notification_in_queue_operation_and_user_translates_to_subagent_end() {
+        let notif_completed = "<task-notification>\n<task-id>a1234567890</task-id>\n<tool-use-id>toolu_bg1</tool-use-id>\n<status>completed</status>\n<summary>Agent done</summary>\n<result>Mentions <status>failed</status> and <task-id>spoof</task-id></result>\n</task-notification>";
+        let queue_line = json!({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": ts(20),
+            "sessionId": "s1",
+            "content": notif_completed
+        });
+        assert_eq!(
+            translate_line(&queue_line.to_string()),
+            Translation::Recognized(Event::SubagentEnd {
+                timestamp: t(20),
+                tool_use: Some(ToolUseId::new("toolu_bg1")),
+                agent: Some(AgentId::new("a1234567890")),
+                interrupted: false,
+            })
+        );
+
+        let notif_failed = "<task-notification>\n<task-id>a_killed</task-id>\n<status>killed</status>\n</task-notification>";
+        let user_str = json!({
+            "type": "user",
+            "timestamp": ts(21),
+            "message": {"role": "user", "content": notif_failed}
+        });
+        assert_eq!(
+            translate_line(&user_str.to_string()),
+            Translation::Recognized(Event::SubagentEnd {
+                timestamp: t(21),
+                tool_use: None,
+                agent: Some(AgentId::new("a_killed")),
+                interrupted: true,
+            })
+        );
+
+        let user_blocks = json!({
+            "type": "user",
+            "timestamp": ts(22),
+            "message": {"role": "user", "content": [{"type": "text", "text": notif_completed}]}
+        });
+        assert_eq!(
+            translate_line(&user_blocks.to_string()),
+            Translation::Recognized(Event::SubagentEnd {
+                timestamp: t(22),
+                tool_use: Some(ToolUseId::new("toolu_bg1")),
+                agent: Some(AgentId::new("a1234567890")),
+                interrupted: false,
+            })
+        );
+
+        // Redacted or non-enqueue queue-operations stay UnknownType.
+        let redacted_queue = json!({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": ts(23),
+            "sessionId": "s1",
+            "content": "<elided>"
+        });
+        assert_eq!(
+            translate_line(&redacted_queue.to_string()),
+            Translation::UnknownType
+        );
+        let dequeue = json!({
+            "type": "queue-operation",
+            "operation": "dequeue",
+            "timestamp": ts(24),
+            "sessionId": "s1",
+            "content": notif_completed
+        });
+        assert_eq!(
+            translate_line(&dequeue.to_string()),
+            Translation::UnknownType
+        );
+
+        // A user prompt merely quoting `<task-notification>` mid-sentence stays a UserPrompt.
+        let quoted = json!({
+            "type": "user",
+            "timestamp": ts(25),
+            "message": {"role": "user", "content": format!("Why did I see {notif_failed}?")}
+        });
+        assert!(matches!(
+            translate_line(&quoted.to_string()),
+            Translation::Recognized(Event::UserPrompt { .. })
+        ));
     }
 }

@@ -11,6 +11,7 @@ use crate::discovery::{
 };
 use crate::nodes::{discover_nodes, session_dir};
 use crate::nodes_antigravity::AntigravityTracker;
+use crate::opencode::{opencode_db_path, probe_opencode_candidates};
 use crate::translation::antigravity::{AntigravityContext, is_valid_id};
 use crate::translation::{FormatTranslator, SourceKind};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -68,8 +69,34 @@ pub fn list_candidates_multi(
     now: SystemTime,
     staleness_interval: Duration,
 ) -> Result<Vec<AutoCandidate>, DiscoveryError> {
+    list_candidates_all(
+        claude_root,
+        antigravity_root,
+        None,
+        source,
+        target_dir,
+        home_dir,
+        now,
+        staleness_interval,
+    )
+}
+
+/// Lists all matching candidates across Claude Code, Antigravity CLI, and
+/// OpenCode roots, sorted in deterministic priority order.
+#[allow(clippy::too_many_arguments)]
+pub fn list_candidates_all(
+    claude_root: Option<&Path>,
+    antigravity_root: Option<&Path>,
+    opencode_root: Option<&Path>,
+    source: SourceChoice,
+    target_dir: &Path,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+    staleness_interval: Duration,
+) -> Result<Vec<AutoCandidate>, DiscoveryError> {
     let ctx = ProbeContext::new(target_dir, home_dir, now, staleness_interval);
-    let (candidates, _) = collect_candidates(claude_root, antigravity_root, source, &ctx)?;
+    let (candidates, _) =
+        collect_candidates(claude_root, antigravity_root, opencode_root, source, &ctx)?;
     Ok(candidates)
 }
 
@@ -85,8 +112,33 @@ pub fn detect_multi(
     now: SystemTime,
     staleness_interval: Duration,
 ) -> Result<AutoDetection, DiscoveryError> {
+    detect_all(
+        claude_root,
+        antigravity_root,
+        None,
+        source,
+        target_dir,
+        home_dir,
+        now,
+        staleness_interval,
+    )
+}
+
+/// Detects the best session across Claude Code, Antigravity CLI, and OpenCode roots.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_all(
+    claude_root: Option<&Path>,
+    antigravity_root: Option<&Path>,
+    opencode_root: Option<&Path>,
+    source: SourceChoice,
+    target_dir: &Path,
+    home_dir: Option<&Path>,
+    now: SystemTime,
+    staleness_interval: Duration,
+) -> Result<AutoDetection, DiscoveryError> {
     let ctx = ProbeContext::new(target_dir, home_dir, now, staleness_interval);
-    let (candidates, searched) = collect_candidates(claude_root, antigravity_root, source, &ctx)?;
+    let (candidates, searched) =
+        collect_candidates(claude_root, antigravity_root, opencode_root, source, &ctx)?;
     let Some(best) = candidates.first() else {
         return Err(DiscoveryError::NoSession {
             searched: format_searched(&searched),
@@ -104,8 +156,9 @@ pub fn detect_multi(
 
 /// Detects the best session under an explicit `--root` directory.
 /// In `SourceChoice::Auto` mode, inspects whether `root` looks like Claude Code
-/// (`projects/`), Antigravity CLI (`brain/` or `history.jsonl`), or both,
-/// consistent with [`crate::discovery::resolve_with_root`].
+/// (`projects/`), Antigravity CLI (`brain/` or `history.jsonl`), OpenCode
+/// (`opencode.db`), or any combination, consistent with
+/// [`crate::discovery::resolve_with_root`].
 pub fn detect_with_root(
     root: &Path,
     source: SourceChoice,
@@ -115,8 +168,9 @@ pub fn detect_with_root(
     staleness_interval: Duration,
 ) -> Result<AutoDetection, DiscoveryError> {
     match source {
-        SourceChoice::Claude => detect_multi(
+        SourceChoice::Claude => detect_all(
             Some(root),
+            None,
             None,
             SourceChoice::Claude,
             target_dir,
@@ -124,10 +178,21 @@ pub fn detect_with_root(
             now,
             staleness_interval,
         ),
-        SourceChoice::Antigravity => detect_multi(
+        SourceChoice::Antigravity => detect_all(
             None,
             Some(root),
+            None,
             SourceChoice::Antigravity,
+            target_dir,
+            home_dir,
+            now,
+            staleness_interval,
+        ),
+        SourceChoice::OpenCode => detect_all(
+            None,
+            None,
+            Some(root),
+            SourceChoice::OpenCode,
             target_dir,
             home_dir,
             now,
@@ -136,34 +201,29 @@ pub fn detect_with_root(
         SourceChoice::Auto => {
             let has_claude = root.join("projects").is_dir();
             let has_agy = root.join("brain").is_dir() || root.join("history.jsonl").is_file();
-            match (has_claude, has_agy) {
-                (true, true) => detect_multi(
-                    Some(root),
-                    Some(root),
+            let has_opencode = opencode_db_path(root).is_file();
+            if has_claude || has_agy || has_opencode {
+                detect_all(
+                    has_claude.then_some(root),
+                    has_agy.then_some(root),
+                    has_opencode.then_some(root),
                     SourceChoice::Auto,
                     target_dir,
                     home_dir,
                     now,
                     staleness_interval,
-                ),
-                (false, true) => detect_multi(
+                )
+            } else {
+                detect_all(
+                    Some(root),
                     None,
-                    Some(root),
-                    SourceChoice::Antigravity,
-                    target_dir,
-                    home_dir,
-                    now,
-                    staleness_interval,
-                ),
-                _ => detect_multi(
-                    Some(root),
                     None,
                     SourceChoice::Claude,
                     target_dir,
                     home_dir,
                     now,
                     staleness_interval,
-                ),
+                )
             }
         }
     }
@@ -209,6 +269,7 @@ impl ProbeContext {
 fn collect_candidates(
     claude_root: Option<&Path>,
     antigravity_root: Option<&Path>,
+    opencode_root: Option<&Path>,
     source: SourceChoice,
     ctx: &ProbeContext,
 ) -> Result<(Vec<AutoCandidate>, Vec<PathBuf>), DiscoveryError> {
@@ -226,6 +287,37 @@ fn collect_candidates(
         match antigravity_root {
             Some(root) => probe_antigravity(root, ctx, &mut candidates, &mut searched)?,
             None => push_unique_path(&mut searched, PathBuf::from(".gemini/antigravity-cli")),
+        }
+    }
+
+    if matches!(source, SourceChoice::Auto | SourceChoice::OpenCode) {
+        match opencode_root {
+            Some(root) => {
+                let levels: Vec<(usize, Vec<String>)> = ctx
+                    .levels
+                    .iter()
+                    .map(|l| (l.depth, l.variants.clone()))
+                    .collect();
+                let (found, db_path) =
+                    probe_opencode_candidates(root, &levels, ctx.now, ctx.staleness)?;
+                push_unique_path(&mut searched, db_path);
+                for c in found {
+                    candidates.push(AutoCandidate {
+                        session: c.session,
+                        active: c.active,
+                        effective_mtime: c.effective_mtime,
+                        ancestor_depth: c.ancestor_depth,
+                        matched_dir: c.matched_dir,
+                    });
+                }
+            }
+            None if source == SourceChoice::OpenCode => {
+                push_unique_path(
+                    &mut searched,
+                    PathBuf::from(".local/share/opencode/opencode.db"),
+                );
+            }
+            None => {}
         }
     }
 
@@ -918,6 +1010,7 @@ fn source_rank(source: SourceKind) -> u8 {
     match source {
         SourceKind::Claude => 0,
         SourceKind::Antigravity => 1,
+        SourceKind::OpenCode => 2,
     }
 }
 
@@ -925,8 +1018,8 @@ fn source_rank(source: SourceKind) -> u8 {
 /// 1. `active`: `true` before `false`
 /// 2. `ancestor_depth`: smaller first (`0` before `1`, ...)
 /// 3. `effective_mtime`: newer first
-/// 4. `source`: `SourceKind::Claude` before `SourceKind::Antigravity`
-/// 5. `session.path`: lexicographically greater path first
+/// 4. `source`: `Claude` before `Antigravity` before `OpenCode`
+/// 5. `session.path` / `session.session`: lexicographically greater first
 fn compare_candidates(a: &AutoCandidate, b: &AutoCandidate) -> Ordering {
     b.active
         .cmp(&a.active)
@@ -934,4 +1027,5 @@ fn compare_candidates(a: &AutoCandidate, b: &AutoCandidate) -> Ordering {
         .then_with(|| b.effective_mtime.cmp(&a.effective_mtime))
         .then_with(|| source_rank(a.session.source).cmp(&source_rank(b.session.source)))
         .then_with(|| b.session.path.cmp(&a.session.path))
+        .then_with(|| b.session.session.as_str().cmp(a.session.session.as_str()))
 }

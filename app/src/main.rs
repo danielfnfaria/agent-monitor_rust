@@ -1,9 +1,10 @@
 use app::auto_discovery;
 use app::cli::{self, Command, Target};
 use app::cpu::process_cpu_time;
-use app::discovery::{ChosenSession, resolve_multi, resolve_with_root};
+use app::discovery::{ChosenSession, resolve_all, resolve_with_root};
 use app::headless;
 use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL};
+use app::opencode::default_opencode_root;
 use app::polling::POLL_INTERVAL;
 use app::tui::config::config_from_environment;
 use app::tui::cpu_meter::Meter;
@@ -13,7 +14,7 @@ use app::tui::term_gfx::GfxSession;
 use app::tui::terminal::{Guard, RealEnvironment, install_panic_hook, install_signal_handlers};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime};
@@ -71,11 +72,11 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(Failure::Usage(message)) => {
-            eprintln!("{message}");
+            let _ = writeln!(io::stderr(), "{message}");
             ExitCode::from(2)
         }
         Err(Failure::Execution(message)) => {
-            eprintln!("{message}");
+            let _ = writeln!(io::stderr(), "{message}");
             ExitCode::from(1)
         }
     }
@@ -106,6 +107,7 @@ fn run() -> Result<u8, Failure> {
 
 fn choose(target: &Target) -> Result<ChosenSession, Failure> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
     if target.auto {
         let target_dir = target
             .request
@@ -129,9 +131,11 @@ fn choose(target: &Target) -> Result<ChosenSession, Failure> {
                 home.ok_or_else(|| Failure::Execution("HOME not set; use --root".to_owned()))?;
             let claude_root = home.join(".claude");
             let agy_root = home.join(".gemini").join("antigravity-cli");
-            auto_discovery::detect_multi(
+            let opencode_root = default_opencode_root(xdg_data_home.as_deref(), Some(&home));
+            auto_discovery::detect_all(
                 Some(&claude_root),
                 Some(&agy_root),
+                opencode_root.as_deref(),
                 target.source,
                 target_dir,
                 Some(&home),
@@ -150,15 +154,24 @@ fn choose(target: &Target) -> Result<ChosenSession, Failure> {
         let agy_root = home
             .as_ref()
             .map(|h| h.join(".gemini").join("antigravity-cli"));
-        return resolve_multi(None, agy_root.as_deref(), target.source, &target.request)
-            .map_err(|e| Failure::Execution(e.to_string()));
+        let opencode_root = default_opencode_root(xdg_data_home.as_deref(), home.as_deref());
+        return resolve_all(
+            None,
+            agy_root.as_deref(),
+            opencode_root.as_deref(),
+            target.source,
+            &target.request,
+        )
+        .map_err(|e| Failure::Execution(e.to_string()));
     }
     let home = home.ok_or_else(|| Failure::Execution("HOME not set; use --root".to_owned()))?;
     let claude_root = home.join(".claude");
     let agy_root = home.join(".gemini").join("antigravity-cli");
-    resolve_multi(
+    let opencode_root = default_opencode_root(xdg_data_home.as_deref(), Some(&home));
+    resolve_all(
         Some(&claude_root),
         Some(&agy_root),
+        opencode_root.as_deref(),
         target.source,
         &target.request,
     )
@@ -194,23 +207,15 @@ fn panel(target: &Target, statistics: bool) -> Result<u8, Failure> {
         Observer::start_for_session(&chosen, POLL_INTERVAL, STALENESS_INTERVAL, DEFAULT_LOG_CAP)
             .map_err(|e| Failure::Execution(read_error(&chosen, &e)))?;
 
-    let parameters = Parameters {
-        frame_rate: configuracao.frame_rate,
-        theme: configuracao.theme,
-        config_warnings: configuracao
-            .warnings
-            .into_iter()
-            .map(|a| a.message)
-            .collect(),
-    };
+    let parameters = Parameters::from_config(configuracao);
     let terminal_failure = |e: io::Error| Failure::Execution(format!("terminal error: {e}"));
 
     install_panic_hook();
     install_signal_handlers();
     let output = {
-        let _guarda = Guard::enter().map_err(terminal_failure)?;
         let mut terminal =
             Terminal::new(CrosstermBackend::new(io::stdout())).map_err(terminal_failure)?;
+        let _guarda = Guard::enter().map_err(terminal_failure)?;
         let mut environment = RealEnvironment::new();
         let mut meter = Meter::of_process();
         let mut gfx = GfxSession::detect(io::stdout());
@@ -219,7 +224,7 @@ fn panel(target: &Target, statistics: bool) -> Result<u8, Failure> {
         reset_slow_path_counter();
         let cpu_start = process_cpu_time();
         let start = Instant::now();
-        let loop_output = event_loop::run_with_gfx(
+        let loop_result = event_loop::run_with_gfx(
             &mut terminal,
             &mut environment,
             &mut poller,
@@ -227,8 +232,14 @@ fn panel(target: &Target, statistics: bool) -> Result<u8, Failure> {
             &mut meter,
             &parameters,
             Some(&mut gfx),
-        )
-        .map_err(terminal_failure)?;
+        );
+        // `Guard` restores the cursor and screen; if `stdout` is already closed
+        // (e.g., terminal hangup), `ratatui::Terminal::drop` would `eprintln!` and
+        // panic when `show_cursor()` fails on a dead PTY.
+        if terminal.show_cursor().is_err() {
+            std::mem::forget(terminal);
+        }
+        let loop_output = loop_result.map_err(terminal_failure)?;
         let window = start.elapsed();
         let expensive_measures = strings_on_slow_path();
         let cpu_end = process_cpu_time();
@@ -245,7 +256,7 @@ fn panel(target: &Target, statistics: bool) -> Result<u8, Failure> {
     };
     let (output, measure) = output;
     if statistics {
-        eprintln!("{}", statistics_line(&measure, &output));
+        let _ = writeln!(io::stderr(), "{}", statistics_line(&measure, &output));
     }
     Ok(u8::try_from(output.code).unwrap_or(1))
 }

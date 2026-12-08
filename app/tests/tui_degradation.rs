@@ -589,8 +589,9 @@ fn check_properties(g: &Generated) -> Result<(), TestCaseError> {
     let tree_height = usize::from(graph_h).saturating_sub(usize::from(info.indicator));
     let top = info.nodes.iter().map(|n| n.area.y).min();
     let base = info.nodes.iter().map(|n| n.area.y + n.area.height).max();
+    let bus_lines = usize::from(info.wrap_columns > 1);
     let busy_ones = match (top, base) {
-        (Some(t), Some(b)) => usize::from(b - t),
+        (Some(t), Some(b)) => usize::from(b - t) + bus_lines,
         _ => 0,
     };
     prop_assert_eq!(
@@ -869,6 +870,8 @@ fn drawing_clips_the_shifted_write_at_the_last_usable_column_at_several_widths()
                     graph: GraphInfo::default(),
                     highlights: vec![],
                     outline: None,
+                    outline_text: app::tui::frame::OutlineText::default(),
+                    corner_logo: None,
                     text: Color::Reset,
                     background: Color::Reset,
                 };

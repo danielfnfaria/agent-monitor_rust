@@ -11,7 +11,7 @@ use std::time::Duration;
 pub const NAME: &str = "agent-monitor";
 
 /// Usage summary: goes to `stderr` along with the argument error (code 2).
-pub const USAGE: &str = "usage: agent-monitor [--auto] [--source auto|claude|antigravity] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]\n       agent-monitor --headless [--auto] [--source auto|claude|antigravity] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]\n       agent-monitor --help | --version";
+pub const USAGE: &str = "usage: agent-monitor [--auto] [--source auto|claude|antigravity|opencode] [--file PATH | --session ID | --project DIR] [--root DIR] [--stats] [TARGET]\n       agent-monitor --headless [--auto] [--source auto|claude|antigravity|opencode] [--duration S] [--interval MS] [--no-recompute] [--quiet] [TARGET]\n       agent-monitor --help | --version";
 
 /// What the user asked for.
 #[derive(Debug, Clone)]
@@ -38,22 +38,22 @@ pub struct Target {
 
 pub fn help_text() -> String {
     format!(
-        "agent-monitor {version}: read-only terminal panel for a Claude Code or\n\
-         Antigravity CLI session and its sub-agents.\n\
+        "agent-monitor {version}: read-only terminal panel for a Claude Code,\n\
+         Antigravity CLI, or OpenCode session and its sub-agents.\n\
          \n\
          {USAGE}\n\
          \n\
-         TARGET (optional): path of a .jsonl transcript, or a session identifier.\n\
+         TARGET (optional): path of a .jsonl transcript / opencode.db, or a session identifier.\n\
          Without a target, observes the most recent session of the current directory.\n\
          \n\
          Target options:\n\
          \x20 --auto          automatically detect the active source and best matching session for\n\
          \x20                 the current directory (or --project) and attach immediately\n\
-         \x20 --source KIND   session source: auto (default), claude, or antigravity\n\
-         \x20 --file PATH     .jsonl transcript to observe\n\
+         \x20 --source KIND   session source: auto (default), claude, antigravity, or opencode\n\
+         \x20 --file PATH     .jsonl transcript or opencode.db to observe\n\
          \x20 --session ID    session identifier\n\
          \x20 --project DIR   working path of the project (its most recent session)\n\
-         \x20 --root DIR      data directory (default: $HOME/.claude and $HOME/.gemini/antigravity-cli); only read\n\
+         \x20 --root DIR      data directory (default: $HOME/.claude, $HOME/.gemini/antigravity-cli, $HOME/.local/share/opencode); only read\n\
          \n\
          Headless mode (no panel; prints a summary per round and the CPU measurement):\n\
          \x20 --headless          enables headless mode\n\
@@ -76,6 +76,9 @@ pub fn help_text() -> String {
          Panel shortcuts (no other key does anything; the panel sends nothing to the session):\n\
          \x20 q, Esc, Ctrl+C     quits\n\
          \x20 p                  pauses or resumes the log scrolling\n\
+         \x20 b                  toggles boxes-only view (default on; hides logs, centers vertically)\n\
+         \x20 l                  toggles session name on the top border (default on)\n\
+         \x20 a, s, d            aligns boxes left, center, or right\n\
          \x20 ?                  shows or hides the shortcuts help\n\
          \n\
          Title bar: `cpu N.N%` is the cost of the observer itself, as a percentage of one\n\
@@ -87,13 +90,15 @@ pub fn help_text() -> String {
          directory is $XDG_CONFIG_HOME, or $HOME/.config if it is not set.\n\
          \x20 frame_rate = N     animation frames per second, from {min} to {max}; default {default}.\n\
          \x20                    Limits only the animation: new data appears without waiting for the frame.\n\
+         \x20 [view]             initial view: boxes_only = true, align = \"left\"|\"center\"|\"right\",\n\
+         \x20                    border_info = true, bars = false.\n\
          \x20 theme = \"name\"     active theme, defined in [themes.name]\n\
          \x20 [themes.name]      colors: text, background, border, opus, sonnet, haiku, gemini_pro,\n\
          \x20                    gemini_flash, gemini, unknown, running, done, error, arrow, session,\n\
-         \x20                    effort, dim, bar_background, bar_claude, bar_antigravity, bar_text.\n\
+         \x20                    effort, dim, bar_background, bar_claude, bar_antigravity, bar_opencode, bar_text.\n\
          \x20                    Without a theme, the panel inherits the terminal's colors (the title\n\
-         \x20                    bar uses magenta for Claude and blue for Gemini/Antigravity, and the\n\
-         \x20                    status bar uses black). For an exact shade, declare it:\n\
+         \x20                    bar uses magenta for Claude, blue for Gemini/Antigravity, green for\n\
+         \x20                    OpenCode, and the status bar uses black). For an exact shade, declare it:\n\
          \x20                    bar_background = \"#232330\" (hexadecimal is accepted).\n",
         version = env!("CARGO_PKG_VERSION"),
         min = MIN_FRAME_RATE,
@@ -202,8 +207,9 @@ fn parse_source(text: &str) -> Result<SourceChoice, String> {
         "auto" => Ok(SourceChoice::Auto),
         "claude" => Ok(SourceChoice::Claude),
         "antigravity" => Ok(SourceChoice::Antigravity),
+        "opencode" => Ok(SourceChoice::OpenCode),
         other => Err(format!(
-            "invalid source: {other} (expected auto, claude, or antigravity)\n{USAGE}"
+            "invalid source: {other} (expected auto, claude, antigravity, or opencode)\n{USAGE}"
         )),
     }
 }
@@ -327,6 +333,10 @@ mod tests {
             panic!("expected panel");
         };
         assert_eq!(t.source, SourceChoice::Antigravity);
+        let Ok(Command::Panel(t, _)) = parse_args(&["--source", "opencode"]) else {
+            panic!("expected panel");
+        };
+        assert_eq!(t.source, SourceChoice::OpenCode);
         let err = parse_args(&["--source", "other"]).unwrap_err();
         assert!(err.contains("invalid source: other"), "{err}");
     }

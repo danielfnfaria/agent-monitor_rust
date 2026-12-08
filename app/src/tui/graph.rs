@@ -10,17 +10,19 @@
 //! the parent is centered in the gap of its children.
 
 use super::frame::{
-    Highlight, LineBuilder, Rectangle, abbreviate, fixed_width, graphemes_with_width,
+    abbreviate, fixed_width, graphemes_with_width, Highlight, LineBuilder, Rectangle,
 };
-use super::layout::{MainSession, Snapshot, abbreviate_model, indicator};
+use super::layout::{abbreviate_model, indicator, MainSession, Snapshot};
 use super::swarm_art::{
-    BeeKind, BeePalette, CLAUDE_LEAD_PALETTE, CROWN_BRIGHT, GEMINI_PALETTE, MINI_BEE_WIDTH,
-    MascotKind, OctopusKind, PaletteKey, PixelCell, QUEEN_PALETTE, SLEEP_MUTED, SPRITE_HEIGHT,
-    SPRITE_WIDTH, SoloRootIcon, SpriteGlyph, SpriteKey, SpritePlacement, SpriteVariant,
-    WORKING_GREEN, active_mascot, effective_octopus_palette, effective_worker_palette,
-    is_swarm_worker, octopus_label, octopus_palette_key, render_bee, render_gemini_logo,
-    render_mini_bee, render_mini_gemini_logo, render_mini_octopus, render_octopus, solo_root_icon,
-    worker_label, worker_status_badge,
+    active_mascot, effective_monster_palette, effective_octopus_palette, effective_robot_palette,
+    effective_worker_palette, is_swarm_worker, monster_palette_key, octopus_label,
+    octopus_palette_key, render_bee, render_mini_bee, render_mini_monster, render_mini_octopus,
+    render_mini_robot, render_monster, render_octopus, render_robot, robot_palette_key,
+    solo_root_icon, worker_label, worker_status_badge, BeeKind, BeePalette, MascotKind,
+    MonsterKind, OctopusKind, PaletteKey, PixelCell, RobotKind, SoloRootIcon, SpriteGlyph,
+    SpriteKey, SpritePlacement, SpriteVariant, CLAUDE_LEAD_PALETTE, CROWN_BRIGHT,
+    GOOGLE_CREATURE_PALETTE, MINI_BEE_WIDTH, OPENCODE_LEAD_PALETTE, QUEEN_PALETTE, SLEEP_MUTED,
+    SPRITE_HEIGHT, SPRITE_WIDTH, WORKING_GREEN,
 };
 use super::theme::{Family, Role};
 use domain::{AgentId, AgentState, AgentView, Parent, Tree};
@@ -160,6 +162,9 @@ pub struct GraphInfo {
     pub node_width: u16,
     pub visible_columns: usize,
     pub total_columns: usize,
+    /// Horizontal wrap columns (`1` = normal layout; `>= 2` when a 1-level fan-out
+    /// splits direct root children across parallel columns connected by a bottom bus).
+    pub wrap_columns: usize,
     pub root: Option<Rectangle>,
     pub nodes: Vec<FrameNode>,
     pub highlights: Vec<Highlight>,
@@ -180,6 +185,169 @@ pub struct GraphInfo {
 pub struct Composition {
     pub lines: Vec<String>,
     pub info: GraphInfo,
+}
+
+impl Composition {
+    /// Shifts the entire rendered graph right by `dx` cells across every layer
+    /// (text lines, root/node geometry, arrows, highlights, pixel-art cells, and
+    /// HD sprite placements) without altering box shapes or content.
+    fn shift_x(&mut self, dx: u16) {
+        if dx == 0 {
+            return;
+        }
+        let pad = " ".repeat(usize::from(dx));
+        for line in &mut self.lines {
+            if !line.is_empty() {
+                line.insert_str(0, &pad);
+            }
+        }
+        if let Some(r) = self.info.root.as_mut() {
+            r.x = r.x.saturating_add(dx);
+        }
+        for n in &mut self.info.nodes {
+            n.area.x = n.area.x.saturating_add(dx);
+            n.arrow.0 = n.arrow.0.saturating_add(dx);
+        }
+        for h in &mut self.info.highlights {
+            h.x = h.x.saturating_add(dx);
+        }
+        for p in &mut self.info.pixel_cells {
+            p.x = p.x.saturating_add(dx);
+        }
+        for s in &mut self.info.sprite_placements {
+            s.col = s.col.saturating_add(dx);
+        }
+    }
+
+    /// Shifts the entire rendered graph vertically by `delta` rows across every
+    /// layer (text lines, root/node geometry, arrows, highlights, pixel-art cells,
+    /// and HD sprite placements) without altering box shapes or content.
+    fn shift_y(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let total = self.lines.len();
+        if delta > 0 {
+            let shift = delta as usize;
+            if shift < total {
+                self.lines.truncate(total - shift);
+                self.lines
+                    .splice(0..0, std::iter::repeat_n(String::new(), shift));
+            }
+        } else {
+            let shift = (-delta) as usize;
+            if shift < total {
+                self.lines.drain(0..shift);
+                self.lines.resize_with(total, String::new);
+            }
+        }
+        let apply = |y: u16| (i32::from(y) + delta).clamp(0, i32::from(u16::MAX)) as u16;
+        if let Some(r) = self.info.root.as_mut() {
+            r.y = apply(r.y);
+        }
+        for n in &mut self.info.nodes {
+            n.area.y = apply(n.area.y);
+            n.arrow.1 = apply(n.arrow.1);
+        }
+        for h in &mut self.info.highlights {
+            h.y = apply(h.y);
+        }
+        for p in &mut self.info.pixel_cells {
+            p.y = apply(p.y);
+        }
+        for s in &mut self.info.sprite_placements {
+            s.row = apply(s.row);
+        }
+    }
+}
+
+/// Real vertical bounds `[min_y, max_y)` (local to the graph region) across
+/// non-empty lines, boxes, arrows, highlights, half-block pixel cells, and HD
+/// sprite placements. Returns `None` when the graph has no occupied rows.
+fn graph_vertical_bounds(
+    lines: &[String],
+    info: &GraphInfo,
+    screen_y: u16,
+    avail_height: u16,
+) -> Option<(u16, u16)> {
+    if avail_height == 0 {
+        return None;
+    }
+    let mut min_y = u16::MAX;
+    let mut max_y = 0u16;
+    let mut include = |y0: u16, y1: u16| {
+        if y1 > y0 {
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y1);
+        }
+    };
+    for (y, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            let row = y.min(u16::MAX as usize) as u16;
+            include(row, row.saturating_add(1));
+        }
+    }
+    if let Some(r) = info.root {
+        let y0 = r.y.saturating_sub(screen_y);
+        include(y0, y0.saturating_add(r.height));
+    }
+    for n in &info.nodes {
+        let y0 = n.area.y.saturating_sub(screen_y);
+        include(y0, y0.saturating_add(n.area.height));
+        let ay = n.arrow.1.saturating_sub(screen_y);
+        include(ay, ay.saturating_add(1));
+    }
+    for h in &info.highlights {
+        let hy = h.y.saturating_sub(screen_y);
+        include(hy, hy.saturating_add(1));
+    }
+    for p in &info.pixel_cells {
+        let py = p.y.saturating_sub(screen_y);
+        include(py, py.saturating_add(1));
+    }
+    for s in &info.sprite_placements {
+        let sy = s.row.saturating_sub(screen_y);
+        include(sy, sy.saturating_add(s.rows));
+    }
+    let max_y = max_y.min(avail_height);
+    (min_y < max_y).then_some((min_y, max_y))
+}
+
+/// Vertical delta needed to center `[min_y, max_y)` inside `avail_height`.
+/// Returns `0` when the content already fills `avail_height` or there is no content.
+fn vertical_center_delta(bounds: Option<(u16, u16)>, avail_height: u16) -> i32 {
+    let Some((min_y, max_y)) = bounds else {
+        return 0;
+    };
+    let content_height = max_y.saturating_sub(min_y);
+    if content_height >= avail_height {
+        return 0;
+    }
+    let target_top = (avail_height - content_height) / 2;
+    i32::from(target_top) - i32::from(min_y)
+}
+
+/// Real horizontal extent of the rendered graph across text, boxes, arrows,
+/// highlights, half-block pixel cells, and HD sprite placements.
+fn graph_content_width(grid_width: u16, info: &GraphInfo, avail_width: u16) -> u16 {
+    let mut max_x = grid_width;
+    if let Some(r) = info.root {
+        max_x = max_x.max(r.x.saturating_add(r.width));
+    }
+    for n in &info.nodes {
+        max_x = max_x.max(n.area.x.saturating_add(n.area.width));
+        max_x = max_x.max(n.arrow.0.saturating_add(1));
+    }
+    for h in &info.highlights {
+        max_x = max_x.max(h.x.saturating_add(h.width));
+    }
+    for p in &info.pixel_cells {
+        max_x = max_x.max(p.x.saturating_add(1));
+    }
+    for s in &info.sprite_placements {
+        max_x = max_x.max(s.col.saturating_add(s.cols));
+    }
+    max_x.min(avail_width)
 }
 
 struct Node<'a> {
@@ -218,13 +386,28 @@ enum RootStyle {
     Solo(SoloRootIcon),
 }
 
+/// Per-node mascot sprite style rendered inside child agent cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardMascot {
+    Bee,
+    Octopus,
+    Monster,
+    Robot,
+}
+
 /// Result of positioning one stage.
 struct Plan {
     stage: Stage,
     node_width: usize,
+    /// Per-visual-column widths (`col_widths[c - 1]` for column `c`).
+    /// Uniform (`vec![node_width; visual_cols]`) except in non-wrapped mascot
+    /// `Stage::Mark`, where each column hugs its own nodes tightly.
+    col_widths: Vec<usize>,
     /// Minimum width of a node in this stage (with the passthrough node's extra).
     min_width: usize,
     columns: usize,
+    /// Horizontal wrap columns (`1` = normal, `2..=fit` = 1-level fan-out split).
+    wrap_cols: usize,
     admitted: Vec<bool>,
     hidden: usize,
     hidden_by_width: usize,
@@ -239,12 +422,17 @@ impl<'a> Graph<'a> {
             None => PaneGraph::new_standard(i),
             Some(MascotKind::Bee) => PaneGraph::new_swarm(i),
             Some(MascotKind::Octopus) => PaneGraph::new_octopus(i),
+            Some(MascotKind::Robot) => PaneGraph::new_robot(i),
         };
         Self { pane }
     }
 
     pub fn requested_height(&self, width: u16) -> u16 {
         self.pane.requested_height(width)
+    }
+
+    pub fn requested_height_in(&self, width: u16, avail_height: u16) -> u16 {
+        self.pane.requested_height_in(width, avail_height)
     }
 
     pub fn compose(
@@ -296,6 +484,21 @@ impl<'a> PaneGraph<'a> {
         Self::from_nodes(i, nodes, Some(MascotKind::Octopus), None)
     }
 
+    fn new_robot(i: &'a Snapshot) -> Self {
+        let keep = octopus_keep_set(&i.tree);
+        let mut nodes = Vec::new();
+        descend(
+            &i.tree,
+            &Parent::Session,
+            None,
+            1,
+            &keep,
+            Some(MascotKind::Robot),
+            &mut nodes,
+        );
+        Self::from_nodes(i, nodes, Some(MascotKind::Robot), None)
+    }
+
     fn from_nodes(
         i: &'a Snapshot,
         nodes: Vec<Node<'a>>,
@@ -322,6 +525,35 @@ impl<'a> PaneGraph<'a> {
             .or_else(|| self.solo_icon.map(RootStyle::Solo))
     }
 
+    /// Whether child agent cards in this graph use 4-line mascot cards
+    /// (Bees/Monsters in Antigravity Swarm, Monsters in regular Antigravity,
+    /// or Octopuses in Claude Code).
+    fn uses_mascot_cards(&self) -> bool {
+        self.mascot.is_some() || self.solo_icon == Some(SoloRootIcon::Gemini)
+    }
+
+    fn card_mascot(&self, agent: &AgentView) -> Option<CardMascot> {
+        match self.mascot {
+            Some(MascotKind::Bee) => {
+                if is_alive_swarm_worker(agent) {
+                    Some(CardMascot::Bee)
+                } else if agent.state == AgentState::Running {
+                    Some(CardMascot::Monster)
+                } else {
+                    None
+                }
+            }
+            Some(MascotKind::Octopus) => {
+                is_active_octopus_agent(agent).then_some(CardMascot::Octopus)
+            }
+            Some(MascotKind::Robot) => is_active_octopus_agent(agent).then_some(CardMascot::Robot),
+            None if self.solo_icon == Some(SoloRootIcon::Gemini) => {
+                (agent.state == AgentState::Running).then_some(CardMascot::Monster)
+            }
+            None => None,
+        }
+    }
+
     fn effective_root_width(&self, cols: usize) -> usize {
         let Some(style) = self.root_style() else {
             return root_width(cols);
@@ -337,7 +569,7 @@ impl<'a> PaneGraph<'a> {
     }
 
     fn stage_node_height(&self, stage: Stage) -> u16 {
-        if self.mascot.is_none() {
+        if !self.uses_mascot_cards() {
             return stage.node_height();
         }
         match stage {
@@ -348,7 +580,7 @@ impl<'a> PaneGraph<'a> {
     }
 
     fn stage_min_width(&self, stage: Stage) -> usize {
-        if self.mascot.is_none() {
+        if !self.uses_mascot_cards() {
             return stage.min_width()
                 + if self.has_passthrough {
                     stage.passthrough_extra()
@@ -365,7 +597,7 @@ impl<'a> PaneGraph<'a> {
     }
 
     fn max_node_width(&self, stage: Stage) -> usize {
-        if self.mascot.is_some() && stage == Stage::Full {
+        if self.uses_mascot_cards() && stage == Stage::Full {
             MAX_SWARM_NODE_WIDTH
         } else {
             MAX_NODE_WIDTH
@@ -407,7 +639,7 @@ impl<'a> PaneGraph<'a> {
         field(&mut m, "model:");
         root_value(&mut m, s.model.as_deref());
         body.push(m);
-        if let Some(a) = s.advisor.as_deref() {
+        if let Some(a) = displayed_advisor(s) {
             let mut m = new();
             field(&mut m, "advisor:");
             root_value(&mut m, Some(a));
@@ -463,7 +695,7 @@ impl<'a> PaneGraph<'a> {
     /// Lead mascot root card height in dual mode: matches `main session`
     /// identically (2 content lines + optional `advisor` + 2 borders).
     fn swarm_root_height(&self, width: usize) -> usize {
-        let body = 2 + usize::from(self.i.session.advisor.is_some());
+        let body = 2 + usize::from(displayed_advisor(&self.i.session).is_some());
         if width < MIN_ROOT_BOX_WIDTH {
             body + 1
         } else {
@@ -471,24 +703,51 @@ impl<'a> PaneGraph<'a> {
         }
     }
 
+    /// Tight natural width of a single 1-row mark node in mascot mode
+    /// (active mascot mark or dimmed passthrough/non-mascot mark).
+    fn natural_mark_width(&self, n: &Node<'_>) -> usize {
+        if let Some(card) = self.card_mascot(n.v) {
+            let label = card_mascot_label(card, n.v);
+            let label_w = fixed_width(&label);
+            let badge_w = 2 + fixed_width(worker_status_badge(n.v.state).1);
+            (MINI_BEE_WIDTH + 1 + label_w + 1 + badge_w).min(MAX_MARK_MASCOT_WIDTH)
+        } else if !n.live {
+            let state_w = fixed_width(state_text(n.v.state));
+            match passthrough_mark_label(n.v) {
+                Some(lbl) => (2 + fixed_width(&lbl) + 3 + state_w).min(MAX_MARK_MASCOT_WIDTH),
+                None => (2 + state_w).min(MAX_MARK_MASCOT_WIDTH),
+            }
+        } else {
+            let lbl_w =
+                passthrough_mark_label(n.v).map_or(fixed_width("agent"), |l| fixed_width(&l));
+            (2 + lbl_w).min(MAX_MARK_MASCOT_WIDTH)
+        }
+    }
+
     /// Tight natural width of mascot node cards so cards hug their content cleanly
     /// without stretching into empty trailing whitespace.
-    fn natural_mascot_node_width(&self, mascot: MascotKind, stage: Stage, columns: usize) -> usize {
+    fn natural_mascot_node_width(&self, stage: Stage, columns: usize) -> usize {
         if stage == Stage::Mark {
-            return MAX_MARK_MASCOT_WIDTH;
+            let mut best = 1usize;
+            for n in &self.nodes {
+                if n.column <= columns {
+                    best = best.max(self.natural_mark_width(n));
+                }
+            }
+            return best.min(MAX_MARK_MASCOT_WIDTH);
         }
         let mut best = self.stage_min_width(stage);
         for n in &self.nodes {
             if n.column > columns {
                 continue;
             }
-            let w = if is_mascot_card_node(mascot, n.v) {
-                let label = mascot_node_label(mascot, n.v);
+            let w = if let Some(card) = self.card_mascot(n.v) {
+                let label = card_mascot_label(card, n.v);
                 let label_w = fixed_width(&label);
                 match stage {
                     Stage::Full => {
-                        let (line1_val_w, line2_val_w) = match mascot {
-                            MascotKind::Bee => {
+                        let (line1_val_w, line2_val_w) = match card {
+                            CardMascot::Bee => {
                                 let l1 = match n.v.model.as_deref() {
                                     Some(m) if !m.trim().is_empty() => {
                                         fixed_width(&present_model(Some(m)))
@@ -498,7 +757,7 @@ impl<'a> PaneGraph<'a> {
                                 let l2 = fixed_width(worker_status_badge(n.v.state).1);
                                 (l1, l2)
                             }
-                            MascotKind::Octopus => {
+                            CardMascot::Octopus | CardMascot::Monster | CardMascot::Robot => {
                                 let l1 = match n.v.model.as_deref() {
                                     Some(m) if !m.trim().is_empty() => {
                                         fixed_width(&present_model(Some(m)))
@@ -552,9 +811,21 @@ impl<'a> PaneGraph<'a> {
     /// (real positioning, no height limit). If not even the mark holds the
     /// columns, what fits plus the indicator line.
     pub fn requested_height(&self, width: u16) -> u16 {
+        self.requested_height_in(width, u16::MAX)
+    }
+
+    /// Height the tree asks for when bounded by `avail_height` in full mode:
+    /// if the natural single-column height fits in `avail_height`, returns it
+    /// unchanged (preserving 1-column layout); if it overflows `avail_height` and
+    /// a 1-level fan-out wraps cleanly across multiple horizontal columns at
+    /// `Stage::Full` with zero hidden agents, returns the compact wrapped height
+    /// (`max_col_h + 1` for the bus row, at least `root_h`) so surplus rows return
+    /// to the log panel.
+    pub fn requested_height_in(&self, width: u16, avail_height: u16) -> u16 {
         let cols = width as usize;
         let root_w = self.effective_root_width(cols);
-        let mut requested = self.root_height(root_w);
+        let root_h = self.root_height(root_w);
+        let mut requested = root_h;
         for stage in Stage::ALL {
             let plan = self.plan(stage, root_w, cols, usize::MAX / 4);
             let children = children_height(
@@ -567,7 +838,82 @@ impl<'a> PaneGraph<'a> {
                 break;
             }
         }
+        let avail = usize::from(avail_height);
+        if requested > avail && self.max_column == 1 {
+            let plans: Vec<Plan> = Stage::ALL
+                .iter()
+                .map(|&s| self.plan(s, root_w, cols, avail))
+                .collect();
+            let chosen = choose(plans).expect("all four stages exist");
+            if chosen.wrap_cols >= 2 && chosen.hidden == 0 {
+                let node_h = self.stage_node_height(chosen.stage) as usize;
+                let admitted_count = chosen.admitted.iter().filter(|&&a| a).count();
+                let max_col_count = admitted_count.div_ceil(chosen.wrap_cols);
+                let wrapped_h = (max_col_count * node_h + 1).max(root_h);
+                if wrapped_h < avail {
+                    requested = wrapped_h;
+                }
+            }
+        }
         u16::try_from(requested).unwrap_or(u16::MAX)
+    }
+
+    /// Evaluates single-column admission and, for a 1-level fan-out (`max_column == 1`)
+    /// that overflows vertically when `fit >= 2`, chooses the smallest `wrap_cols` in
+    /// `2..=fit` that strictly increases admitted targets (reserving 1 bottom row for
+    /// the horizontal bus connecting the parallel columns).
+    fn admit_with_wrap(
+        &self,
+        columns: usize,
+        fit: usize,
+        node_h: usize,
+        lines: usize,
+    ) -> (usize, Vec<bool>) {
+        let single = admit(
+            &self.nodes,
+            columns,
+            node_h,
+            lines,
+            self.uses_mascot_cards(),
+        );
+        let single_hidden = self.hidden_of(&single);
+        if single_hidden == 0 || self.max_column != 1 || fit < 2 || lines < node_h + 1 {
+            return (1, single);
+        }
+        let box_budget = lines - 1;
+        let per_col = box_budget / node_h;
+        if per_col == 0 {
+            return (1, single);
+        }
+        let mut order: Vec<usize> = (0..self.nodes.len())
+            .filter(|&u| self.nodes[u].target)
+            .collect();
+        if self.uses_mascot_cards() {
+            order.sort_by_key(|&u| (swarm_priority(self.nodes[u].v.state), u));
+        }
+        let total_targets = order.len();
+        let single_admitted = total_targets.saturating_sub(single_hidden);
+
+        let mut best_wrap = 1usize;
+        let mut best_admitted = single_admitted;
+        for w_cols in 2..=fit {
+            let cap = w_cols.saturating_mul(per_col).min(total_targets);
+            if cap > best_admitted {
+                best_admitted = cap;
+                best_wrap = w_cols;
+                if best_admitted == total_targets {
+                    break;
+                }
+            }
+        }
+        if best_wrap <= 1 {
+            return (1, single);
+        }
+        let mut admitted = vec![false; self.nodes.len()];
+        for &u in order.iter().take(best_admitted) {
+            admitted[u] = true;
+        }
+        (best_wrap, admitted)
     }
 
     /// Positions the stage for real: how many columns fit, which nodes fit and
@@ -578,21 +924,8 @@ impl<'a> PaneGraph<'a> {
         let available = width.saturating_sub(root_w);
         let fit = available / (GAP + min_width);
         let columns = fit.min(self.max_column);
-        let cap = match self.mascot {
-            Some(mascot) => self.natural_mascot_node_width(mascot, stage, columns),
-            None => self.max_node_width(stage),
-        };
-        let node_width = if stage == Stage::Mark && self.mascot.is_none() {
-            1
-        } else if columns == 0 {
-            min_width
-        } else {
-            ((available - columns * GAP) / columns)
-                .min(cap)
-                .max(min_width)
-        };
 
-        let mut admitted = admit(&self.nodes, columns, node_h, height, self.mascot.is_some());
+        let (mut wrap_cols, mut admitted) = self.admit_with_wrap(columns, fit, node_h, height);
         let mut hidden = self.hidden_of(&admitted);
         let mut tree_lines = height;
         let mut indicator = false;
@@ -602,15 +935,67 @@ impl<'a> PaneGraph<'a> {
             // agent without warning. With no width for even `+N`, the line is left to
             // the tree (explicit case: nothing reasonable fits).
             let least = height.saturating_sub(1);
-            let admitted2 = admit(&self.nodes, columns, node_h, least, self.mascot.is_some());
+            let (wrap_cols2, admitted2) = self.admit_with_wrap(columns, fit, node_h, least);
             let hidden2 = self.hidden_of(&admitted2);
             if indicator_fits(width, root_w, hidden2) {
                 tree_lines = least;
+                wrap_cols = wrap_cols2;
                 admitted = admitted2;
                 hidden = hidden2;
                 indicator = true;
             }
         }
+        let visual_cols = if columns == 0 {
+            0
+        } else {
+            columns.max(wrap_cols)
+        };
+        let (node_width, col_widths) = if stage == Stage::Mark
+            && self.uses_mascot_cards()
+            && visual_cols > 0
+            && wrap_cols <= 1
+        {
+            let natural_cols: Vec<usize> = (1..=columns)
+                .map(|c| {
+                    let admitted_max = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|&(u, n)| admitted[u] && n.column == c)
+                        .map(|(_, n)| self.natural_mark_width(n))
+                        .max();
+                    admitted_max
+                        .or_else(|| {
+                            self.nodes
+                                .iter()
+                                .filter(|n| n.column == c)
+                                .map(|n| self.natural_mark_width(n))
+                                .max()
+                        })
+                        .unwrap_or(1)
+                })
+                .collect();
+            let budget = available.saturating_sub(columns * GAP);
+            let widths = distribute_mark_column_widths(&natural_cols, budget);
+            let max_w = widths.iter().copied().max().unwrap_or(min_width);
+            (max_w, widths)
+        } else {
+            let cap = if self.uses_mascot_cards() {
+                self.natural_mascot_node_width(stage, columns)
+            } else {
+                self.max_node_width(stage)
+            };
+            let w = if stage == Stage::Mark && !self.uses_mascot_cards() {
+                1
+            } else if visual_cols == 0 {
+                min_width
+            } else {
+                ((available - visual_cols * GAP) / visual_cols)
+                    .min(cap)
+                    .max(min_width)
+            };
+            (w, vec![w; visual_cols])
+        };
         let hidden_by_width = self
             .nodes
             .iter()
@@ -619,8 +1004,10 @@ impl<'a> PaneGraph<'a> {
         Plan {
             stage,
             node_width,
+            col_widths,
             min_width,
             columns,
+            wrap_cols,
             admitted,
             hidden,
             hidden_by_width,
@@ -692,14 +1079,52 @@ impl<'a> PaneGraph<'a> {
             let h = lines.len();
             (Some((lines, glyph, marks)), h)
         };
-        let pos = positions(
-            &self.nodes,
-            &plan.admitted,
-            node_h,
-            rh,
-            plan.tree_lines,
-            rows,
-        );
+        let wrapped_buckets: Option<Vec<Vec<usize>>> = if plan.wrap_cols > 1 {
+            let buckets = partition_wrapped_columns(
+                &self.nodes,
+                &plan.admitted,
+                plan.wrap_cols,
+                self.uses_mascot_cards(),
+            );
+            (buckets.len() > 1).then_some(buckets)
+        } else {
+            None
+        };
+        let mut visual_col = vec![0usize; self.nodes.len()];
+        let (pos, bus_y, actual_wrap_cols) = if let Some(buckets) = &wrapped_buckets {
+            let mut y = vec![0usize; self.nodes.len()];
+            for (c, bucket) in buckets.iter().enumerate() {
+                for (k, &u) in bucket.iter().enumerate() {
+                    y[u] = k * node_h;
+                    visual_col[u] = c + 1;
+                }
+            }
+            let col0 = &buckets[0];
+            let max_col_h = col0.len() * node_h;
+            let first_center = (node_h - 1) / 2;
+            let last_center = col0.len().saturating_sub(1) * node_h + (node_h - 1) / 2;
+            let mid = (first_center + last_center) / 2;
+            let root_y = mid
+                .saturating_sub(rh.saturating_sub(1) / 2)
+                .min(plan.tree_lines.saturating_sub(rh));
+            (Positions { y, root_y }, Some(max_col_h), buckets.len())
+        } else {
+            for (u, n) in self.nodes.iter().enumerate() {
+                visual_col[u] = n.column;
+            }
+            (
+                positions(
+                    &self.nodes,
+                    &plan.admitted,
+                    node_h,
+                    rh,
+                    plan.tree_lines,
+                    rows,
+                ),
+                None,
+                1,
+            )
+        };
 
         // Root.
         if let Some(style) = self.root_style() {
@@ -782,7 +1207,12 @@ impl<'a> PaneGraph<'a> {
             height: rh as u16,
         });
 
-        let column_x = |c: usize| root_w + GAP + (c - 1) * (w + GAP);
+        let mut col_x = Vec::with_capacity(plan.col_widths.len());
+        let mut cursor_x = root_w + GAP;
+        for &cw in &plan.col_widths {
+            col_x.push(cursor_x);
+            cursor_x += cw + GAP;
+        }
         let admitted_children = |parent: Option<usize>| -> Vec<usize> {
             (0..self.nodes.len())
                 .filter(|&k| plan.admitted[k] && self.nodes[k].parent == parent)
@@ -790,32 +1220,39 @@ impl<'a> PaneGraph<'a> {
         };
 
         // Nodes.
+        let mut drawn_w = vec![0usize; self.nodes.len()];
         let mut nodes_info = Vec::new();
         for (u, n) in self.nodes.iter().enumerate() {
             if !plan.admitted[u] {
                 continue;
             }
-            let x = column_x(n.column);
+            let vc = visual_col[u];
+            let x = col_x[vc - 1];
+            let cw = plan.col_widths[vc - 1];
             let y = pos.y[u];
-            if let Some(mascot) = self.mascot.filter(|&m| is_mascot_card_node(m, n.v)) {
-                self.draw_mascot_agent_node(
-                    mascot,
+            if let Some(card) = self.card_mascot(n.v) {
+                drawn_w[u] = self.draw_mascot_agent_node(
+                    card,
                     n,
                     stage,
                     x,
                     y,
-                    w,
+                    cw,
                     screen_y,
                     &mut grid,
                     &mut highlights,
                     &mut pixel_cells,
                     &mut sprite_placements,
                 );
-            } else if self.mascot.is_some() && stage == Stage::Full {
-                self.draw_swarm_helper_full_node(n, x, y, w, screen_y, &mut grid, &mut highlights);
+            } else if self.uses_mascot_cards() && stage == Stage::Full {
+                self.draw_swarm_helper_full_node(n, x, y, cw, screen_y, &mut grid, &mut highlights);
+                drawn_w[u] = cw;
+            } else if self.uses_mascot_cards() && stage == Stage::Mark {
+                drawn_w[u] =
+                    self.draw_non_mascot_mark(n, x, y, cw, screen_y, &mut grid, &mut highlights);
             } else {
                 let family = Role::Family(Family::from_model(n.v.model.as_deref()));
-                let (lines, marks) = self.node_lines(n, stage, w);
+                let (lines, marks) = self.node_lines(n, stage, cw);
                 for (k, l) in lines.iter().enumerate() {
                     grid.write(x, y + k, l);
                 }
@@ -845,7 +1282,7 @@ impl<'a> PaneGraph<'a> {
                             screen_y,
                             x,
                             y + k,
-                            w,
+                            cw,
                             Role::Dim,
                             theme.color(Role::Dim),
                             false,
@@ -865,11 +1302,12 @@ impl<'a> PaneGraph<'a> {
                         false,
                     );
                 }
+                drawn_w[u] = if stage == Stage::Mark { 1 } else { cw };
             }
             let area = Rectangle {
                 x: x as u16,
                 y: screen_y + y as u16,
-                width: w as u16,
+                width: cw as u16,
                 height: node_h as u16,
             };
             nodes_info.push(FrameNode {
@@ -885,102 +1323,196 @@ impl<'a> PaneGraph<'a> {
             });
         }
 
-        // Connectors: from each parent (the root included) to the displayed children.
-        let mut parents: Vec<Option<usize>> = vec![None];
-        parents.extend(
-            (0..self.nodes.len())
-                .filter(|&u| plan.admitted[u])
-                .map(Some),
-        );
-        for parent in parents {
-            let children = admitted_children(parent);
-            if children.is_empty() {
-                continue;
-            }
-            let (gap_x, parent_line) = match parent {
-                None => (root_w, pos.root_y + rh.saturating_sub(1) / 2),
-                Some(p) => (
-                    column_x(self.nodes[p].column) + w,
-                    pos.y[p] + (node_h - 1) / 2,
-                ),
-            };
-            let centers: Vec<usize> = children
-                .iter()
-                .map(|&f| pos.y[f] + (node_h - 1) / 2)
-                .collect();
-            let top = centers
-                .iter()
-                .copied()
-                .min()
-                .unwrap_or(parent_line)
-                .min(parent_line);
-            let base = centers
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(parent_line)
-                .max(parent_line);
-            for line in top..=base {
-                let child = centers.contains(&line);
-                let above = line > top;
-                let below = line < base;
-                let left = line == parent_line;
-                // Four-cell gap: dot at the parent's exit, trunk, dash, arrow.
-                if left {
-                    grid.write(gap_x, line, EXIT_DOT);
+        // Connectors: wrapped horizontal bus (`└────┴────┘`) when 1-level fan-out
+        // splits across multiple columns, or normal hierarchical parent -> children connectors.
+        let draw_branch_tip = |grid: &mut Grid,
+                               highlights: &mut Vec<Highlight>,
+                               gap_x: usize,
+                               line: usize,
+                               destination: Option<usize>| {
+            grid.write(gap_x + 2, line, DOTTED_DASH);
+            grid.write(gap_x + 3, line, ARROW);
+            let (arrow_color, arrow_bold, pulse_color) = match destination {
+                Some(d) if self.card_mascot(self.nodes[d].v).is_some() => {
+                    let card = self.card_mascot(self.nodes[d].v).expect("checked");
+                    let p = card_mascot_palette(card, self.nodes[d].v);
+                    (p.accent, self.nodes[d].live, WORKING_GREEN)
                 }
-                grid.write(gap_x + 1, line, trunk(above, below, left, child));
-                if child {
-                    grid.write(gap_x + 2, line, DOTTED_DASH);
-                    grid.write(gap_x + 3, line, ARROW);
-                    let destination = centers.iter().position(|&c| c == line).map(|k| children[k]);
-                    let (arrow_color, arrow_bold, pulse_color) = match destination {
-                        Some(d)
-                            if self
-                                .mascot
-                                .is_some_and(|m| is_mascot_card_node(m, self.nodes[d].v)) =>
-                        {
-                            let p = mascot_agent_palette(
-                                self.mascot.expect("checked"),
-                                self.nodes[d].v,
-                            );
-                            (p.accent, self.nodes[d].live, WORKING_GREEN)
+                _ => (theme.color(Role::Arrow), true, theme.color(Role::Running)),
+            };
+            push_highlight(
+                highlights,
+                screen_y,
+                gap_x + 3,
+                line,
+                1,
+                Role::Arrow,
+                arrow_color,
+                arrow_bold,
+            );
+            let pulse_x = gap_x + 1 + pulse_position(self.i.tick);
+            let movable = pulse_x < gap_x + 3;
+            if destination.is_some_and(|d| self.nodes[d].live) && movable {
+                push_highlight(
+                    highlights,
+                    screen_y,
+                    pulse_x,
+                    line,
+                    1,
+                    Role::Running,
+                    pulse_color,
+                    true,
+                );
+            }
+        };
+
+        if let (Some(buckets), Some(bus_row)) = (&wrapped_buckets, bus_y) {
+            let parent_line = pos.root_y + rh.saturating_sub(1) / 2;
+            let trunk_xs: Vec<usize> = (0..buckets.len()).map(|c| col_x[c] - GAP + 1).collect();
+
+            // Column 0: normal trunk from `top` down to `bus_row`, exiting root with `•`.
+            {
+                let gap_x = root_w;
+                let tx = trunk_xs[0];
+                let col0 = &buckets[0];
+                let centers: Vec<usize> =
+                    col0.iter().map(|&f| pos.y[f] + (node_h - 1) / 2).collect();
+                let top = centers
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(parent_line)
+                    .min(parent_line);
+                for line in top..bus_row {
+                    let child = centers.contains(&line);
+                    let above = line > top;
+                    let below = true;
+                    let left = line == parent_line;
+                    if left {
+                        grid.write(gap_x, line, EXIT_DOT);
+                    }
+                    grid.write(tx, line, trunk(above, below, left, child));
+                    if child {
+                        let dest = centers.iter().position(|&c| c == line).map(|k| col0[k]);
+                        draw_branch_tip(&mut grid, &mut highlights, gap_x, line, dest);
+                    }
+                }
+                let left_at_bus = bus_row == parent_line;
+                if left_at_bus {
+                    grid.write(gap_x, bus_row, EXIT_DOT);
+                }
+                let below_bus = parent_line > bus_row;
+                grid.write(
+                    tx,
+                    bus_row,
+                    trunk(bus_row > top, below_bus, left_at_bus, true),
+                );
+                if below_bus {
+                    for line in (bus_row + 1)..=parent_line {
+                        let left = line == parent_line;
+                        if left {
+                            grid.write(gap_x, line, EXIT_DOT);
                         }
-                        _ => (theme.color(Role::Arrow), true, theme.color(Role::Running)),
-                    };
-                    push_highlight(
-                        &mut highlights,
-                        screen_y,
-                        gap_x + 3,
-                        line,
-                        1,
-                        Role::Arrow,
-                        arrow_color,
-                        arrow_bold,
-                    );
-                    // Pulse: color only, on the two movable cells of the gap — the trunk
-                    // of this line and the `┈` dash. The exit dot `•` and the tip
-                    // `▶` stay still, so the arrow does not change color. Painting
-                    // the trunk is what gives a walk instead of a blink: on a branch
-                    // line (`┬`/`├`/`└`) the dash is the only `┈` cell, and without
-                    // the trunk the pulse would light up one tick in every three.
-                    // It advances on the animation tick that already exists (no frame
-                    // or rate of its own), only for a running agent: the session
-                    // state does not enter, whoever works is the destination. The destination
-                    // already has a glyph and state as text.
-                    let pulse_x = gap_x + 1 + pulse_position(self.i.tick);
-                    let movable = pulse_x < gap_x + 3;
-                    if destination.is_some_and(|d| self.nodes[d].live) && movable {
-                        push_highlight(
-                            &mut highlights,
-                            screen_y,
-                            pulse_x,
-                            line,
-                            1,
-                            Role::Running,
-                            pulse_color,
-                            true,
-                        );
+                        grid.write(tx, line, trunk(true, line < parent_line, left, false));
+                    }
+                }
+            }
+
+            // Extra columns `1..buckets.len()`: trunk rises from `bus_row` up to each column's boxes.
+            for (c, bucket) in buckets.iter().enumerate().skip(1) {
+                let gap_x = col_x[c] - GAP;
+                let tx = trunk_xs[c];
+                let centers: Vec<usize> = bucket
+                    .iter()
+                    .map(|&f| pos.y[f] + (node_h - 1) / 2)
+                    .collect();
+                let Some(&top) = centers.iter().min() else {
+                    continue;
+                };
+                for line in top..bus_row {
+                    let child = centers.contains(&line);
+                    let above = line > top;
+                    let below = true;
+                    grid.write(tx, line, trunk(above, below, false, child));
+                    if child {
+                        let dest = centers.iter().position(|&k| k == line).map(|k| bucket[k]);
+                        draw_branch_tip(&mut grid, &mut highlights, gap_x, line, dest);
+                    }
+                }
+                let is_last = c + 1 == buckets.len();
+                grid.write(tx, bus_row, if is_last { "┘" } else { "┴" });
+            }
+
+            // Horizontal bus strokes connecting `trunk_xs[0]` .. `trunk_xs[last]` on `bus_row`.
+            if let (Some(&first_tx), Some(&last_tx)) = (trunk_xs.first(), trunk_xs.last()) {
+                for x in (first_tx + 1)..last_tx {
+                    if !trunk_xs.contains(&x) {
+                        grid.write(x, bus_row, "─");
+                    }
+                }
+            }
+        } else {
+            let mut parents: Vec<Option<usize>> = vec![None];
+            parents.extend(
+                (0..self.nodes.len())
+                    .filter(|&u| plan.admitted[u])
+                    .map(Some),
+            );
+            for parent in parents {
+                let children = admitted_children(parent);
+                if children.is_empty() {
+                    continue;
+                }
+                let (gap_x, dot_x, parent_line) = match parent {
+                    None => (root_w, root_w, pos.root_y + rh.saturating_sub(1) / 2),
+                    Some(p) => {
+                        let pc = self.nodes[p].column;
+                        let px = col_x[pc - 1];
+                        let pcw = plan.col_widths[pc - 1];
+                        let gx = px + pcw;
+                        let dx = if stage == Stage::Mark && drawn_w[p] > 0 && drawn_w[p] < pcw {
+                            px + drawn_w[p]
+                        } else {
+                            gx
+                        };
+                        (gx, dx, pos.y[p] + (node_h - 1) / 2)
+                    }
+                };
+                let centers: Vec<usize> = children
+                    .iter()
+                    .map(|&f| pos.y[f] + (node_h - 1) / 2)
+                    .collect();
+                let top = centers
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(parent_line)
+                    .min(parent_line);
+                let base = centers
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(parent_line)
+                    .max(parent_line);
+                for line in top..=base {
+                    let child = centers.contains(&line);
+                    let above = line > top;
+                    let below = line < base;
+                    let left = line == parent_line;
+                    // Four-cell gap: dot at the parent's exit, trunk, dash, arrow.
+                    // In `Stage::Mark`, bridge continuously from `dot_x` to the trunk
+                    // when a shorter sibling leaves trailing space inside its column.
+                    if left {
+                        grid.write(dot_x, line, EXIT_DOT);
+                        for bx in (dot_x + 1)..=gap_x {
+                            grid.write(bx, line, DOTTED_DASH);
+                        }
+                    }
+                    grid.write(gap_x + 1, line, trunk(above, below, left, child));
+                    if child {
+                        let destination =
+                            centers.iter().position(|&c| c == line).map(|k| children[k]);
+                        draw_branch_tip(&mut grid, &mut highlights, gap_x, line, destination);
                     }
                 }
             }
@@ -990,7 +1522,7 @@ impl<'a> PaneGraph<'a> {
         if self.nodes.is_empty() {
             let msg = match self.mascot {
                 Some(MascotKind::Bee) => "(no active workers)",
-                Some(MascotKind::Octopus) => "(no active agents)",
+                Some(MascotKind::Octopus | MascotKind::Robot) => "(no active agents)",
                 None => "(no agents running)",
             };
             let mut m = LineBuilder::new();
@@ -1017,9 +1549,11 @@ impl<'a> PaneGraph<'a> {
             }
         }
 
-        let free =
-            plan.tree_lines
-                .saturating_sub(children_height(&self.nodes, &plan.admitted, node_h));
+        let used_rows = match bus_y {
+            Some(bus_row) => bus_row + 1,
+            None => children_height(&self.nodes, &plan.admitted, node_h),
+        };
+        let free = plan.tree_lines.saturating_sub(used_rows);
         let info = GraphInfo {
             stage,
             live_count: self.live_count,
@@ -1031,6 +1565,7 @@ impl<'a> PaneGraph<'a> {
             node_width: w as u16,
             visible_columns: plan.columns,
             total_columns: self.max_column,
+            wrap_columns: actual_wrap_cols,
             root: root_area,
             nodes: nodes_info,
             highlights,
@@ -1039,10 +1574,20 @@ impl<'a> PaneGraph<'a> {
             candidates,
             indicator: drew_indicator,
         };
-        Composition {
+        let content_width = graph_content_width(grid.content_width(), &info, cols as u16);
+        let dx = self.i.view.align.offset(cols as u16, content_width);
+        let mut composition = Composition {
             lines: grid.lines(),
             info,
+        };
+        composition.shift_x(dx);
+        if self.i.view.boxes_only {
+            let bounds =
+                graph_vertical_bounds(&composition.lines, &composition.info, screen_y, rows as u16);
+            let dy = vertical_center_delta(bounds, rows as u16);
+            composition.shift_y(dy);
         }
+        composition
     }
 
     /// Root card with pixel-art sprite:
@@ -1080,9 +1625,15 @@ impl<'a> PaneGraph<'a> {
                     &["claude ♛", "♛"],
                     "♛ ",
                 ),
+                RootStyle::Mascot(MascotKind::Robot) => (
+                    OPENCODE_LEAD_PALETTE,
+                    PaletteKey::OpenCodeLead,
+                    &["opencode ♛", "oc ♛", "♛"],
+                    "♛ ",
+                ),
                 RootStyle::Solo(SoloRootIcon::Gemini) => (
-                    GEMINI_PALETTE,
-                    PaletteKey::Gemini,
+                    GOOGLE_CREATURE_PALETTE,
+                    PaletteKey::Google,
                     &["main session", "main"],
                     "✦ ",
                 ),
@@ -1091,6 +1642,12 @@ impl<'a> PaneGraph<'a> {
                     PaletteKey::ClaudeLead,
                     &["main session", "main"],
                     "● ",
+                ),
+                RootStyle::Solo(SoloRootIcon::OpenCode) => (
+                    OPENCODE_LEAD_PALETTE,
+                    PaletteKey::OpenCodeLead,
+                    &["main session", "main"],
+                    "◈ ",
                 ),
             };
         let gold = palette.accent;
@@ -1107,7 +1664,7 @@ impl<'a> PaneGraph<'a> {
             let mut m = LineBuilder::new();
             root_value(&mut m, s.model.as_deref());
             plain.push((m.up_to(width), false));
-            if let Some(a) = s.advisor.as_deref() {
+            if let Some(a) = displayed_advisor(s) {
                 let mut m = LineBuilder::new();
                 root_value(&mut m, Some(a));
                 plain.push((m.up_to(width), false));
@@ -1166,8 +1723,8 @@ impl<'a> PaneGraph<'a> {
             }
             root_value(&mut r0, s.model.as_deref());
 
-            // Optional advisor row (present iff `session.advisor` is set, matching `main session`)
-            let advisor_row = s.advisor.as_deref().map(|a| {
+            // Optional advisor row (present iff `session.advisor` is set and distinct from `model`)
+            let advisor_row = displayed_advisor(s).map(|a| {
                 let mut ra = LineBuilder::new();
                 if let Some(col) = label_col {
                     field_at(&mut ra, "advisor:", col);
@@ -1237,7 +1794,7 @@ impl<'a> PaneGraph<'a> {
             }
             lines.push(finished_box_line(format!("{pad}{t0}"), interior, "│"));
 
-            if let Some(a) = s.advisor.as_deref() {
+            if let Some(a) = displayed_advisor(s) {
                 let mut ra = LineBuilder::new();
                 root_value(&mut ra, Some(a));
                 let (ta, sa) = ra.up_to_with_segments(interior.saturating_sub(1));
@@ -1358,7 +1915,7 @@ impl<'a> PaneGraph<'a> {
         }
 
         // Overlay pixel-art root sprite (full 5x2 or compact 2-cell mini).
-        let solo_claude_state = if s.busy {
+        let solo_state = if s.busy {
             AgentState::Running
         } else {
             AgentState::Completed
@@ -1379,10 +1936,30 @@ impl<'a> PaneGraph<'a> {
                     },
                     palette,
                 ),
-                RootStyle::Solo(SoloRootIcon::Gemini) => render_gemini_logo(s.busy, self.i.tick),
+                RootStyle::Mascot(MascotKind::Robot) => render_robot(
+                    RobotKind::Lead {
+                        busy: s.busy,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                RootStyle::Solo(SoloRootIcon::Gemini) => render_monster(
+                    MonsterKind::Agent {
+                        state: solo_state,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
                 RootStyle::Solo(SoloRootIcon::Claude) => render_octopus(
                     OctopusKind::Agent {
-                        state: solo_claude_state,
+                        state: solo_state,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                RootStyle::Solo(SoloRootIcon::OpenCode) => render_robot(
+                    RobotKind::Agent {
+                        state: solo_state,
                         tick: self.i.tick,
                     },
                     palette,
@@ -1419,13 +1996,24 @@ impl<'a> PaneGraph<'a> {
                     (RootStyle::Mascot(MascotKind::Octopus), false) => {
                         SpriteVariant::OctopusLeadWaiting
                     }
+                    (RootStyle::Mascot(MascotKind::Robot), true) if self.i.tick % 2 == 0 => {
+                        SpriteVariant::RobotLeadWorking0
+                    }
+                    (RootStyle::Mascot(MascotKind::Robot), true) => {
+                        SpriteVariant::RobotLeadWorking1
+                    }
+                    (RootStyle::Mascot(MascotKind::Robot), false) => {
+                        SpriteVariant::RobotLeadWaiting
+                    }
                     (RootStyle::Solo(SoloRootIcon::Gemini), true) if self.i.tick % 2 == 0 => {
-                        SpriteVariant::GeminiLogoWorking0
+                        SpriteVariant::MonsterAgentWorking0
                     }
                     (RootStyle::Solo(SoloRootIcon::Gemini), true) => {
-                        SpriteVariant::GeminiLogoWorking1
+                        SpriteVariant::MonsterAgentWorking1
                     }
-                    (RootStyle::Solo(SoloRootIcon::Gemini), false) => SpriteVariant::GeminiLogoIdle,
+                    (RootStyle::Solo(SoloRootIcon::Gemini), false) => {
+                        SpriteVariant::MonsterAgentWaiting
+                    }
                     (RootStyle::Solo(SoloRootIcon::Claude), true) if self.i.tick % 2 == 0 => {
                         SpriteVariant::OctopusAgentWorking0
                     }
@@ -1434,6 +2022,15 @@ impl<'a> PaneGraph<'a> {
                     }
                     (RootStyle::Solo(SoloRootIcon::Claude), false) => {
                         SpriteVariant::OctopusAgentWaiting
+                    }
+                    (RootStyle::Solo(SoloRootIcon::OpenCode), true) if self.i.tick % 2 == 0 => {
+                        SpriteVariant::RobotAgentWorking0
+                    }
+                    (RootStyle::Solo(SoloRootIcon::OpenCode), true) => {
+                        SpriteVariant::RobotAgentWorking1
+                    }
+                    (RootStyle::Solo(SoloRootIcon::OpenCode), false) => {
+                        SpriteVariant::RobotAgentWaiting
                     }
                 };
                 sprite_placements.push(SpritePlacement {
@@ -1475,12 +2072,30 @@ impl<'a> PaneGraph<'a> {
                     },
                     palette,
                 ),
-                RootStyle::Solo(SoloRootIcon::Gemini) => {
-                    render_mini_gemini_logo(s.busy, self.i.tick)
-                }
+                RootStyle::Mascot(MascotKind::Robot) => render_mini_robot(
+                    RobotKind::Lead {
+                        busy: s.busy,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                RootStyle::Solo(SoloRootIcon::Gemini) => render_mini_monster(
+                    MonsterKind::Agent {
+                        state: solo_state,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
                 RootStyle::Solo(SoloRootIcon::Claude) => render_mini_octopus(
                     OctopusKind::Agent {
-                        state: solo_claude_state,
+                        state: solo_state,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                RootStyle::Solo(SoloRootIcon::OpenCode) => render_mini_robot(
+                    RobotKind::Agent {
+                        state: solo_state,
                         tick: self.i.tick,
                     },
                     palette,
@@ -1504,11 +2119,12 @@ impl<'a> PaneGraph<'a> {
     }
 
     /// Rich 1-row mascot mark: `[2-cell mini-mascot] name ● status`, degrading
-    /// with the available width down to the bare mini-mascot.
+    /// with the available width down to the bare mini-mascot. Returns the exact
+    /// drawn width in cells (`<= w`).
     #[allow(clippy::too_many_arguments)]
     fn draw_mascot_mark(
         &self,
-        mascot: MascotKind,
+        card: CardMascot,
         n: &Node<'_>,
         label: &str,
         palette_key: &str,
@@ -1519,21 +2135,35 @@ impl<'a> PaneGraph<'a> {
         highlights: &mut Vec<Highlight>,
         pixel_cells: &mut Vec<PixelCell>,
         sprite_placements: &mut Vec<SpritePlacement>,
-    ) {
+    ) -> usize {
         let v = n.v;
         let tick = self.i.tick;
         let running = v.state == AgentState::Running;
         let (status_glyph, status_word, status_color) = worker_status_badge(v.state);
-        let mini = match mascot {
-            MascotKind::Bee => render_mini_bee(
+        let mini = match card {
+            CardMascot::Bee => render_mini_bee(
                 BeeKind::Worker {
                     state: v.state,
                     tick,
                 },
                 palette,
             ),
-            MascotKind::Octopus => render_mini_octopus(
+            CardMascot::Octopus => render_mini_octopus(
                 OctopusKind::Agent {
+                    state: v.state,
+                    tick,
+                },
+                palette,
+            ),
+            CardMascot::Monster => render_mini_monster(
+                MonsterKind::Agent {
+                    state: v.state,
+                    tick,
+                },
+                palette,
+            ),
+            CardMascot::Robot => render_mini_robot(
+                RobotKind::Agent {
                     state: v.state,
                     tick,
                 },
@@ -1543,22 +2173,38 @@ impl<'a> PaneGraph<'a> {
         write_sprite_row(grid, pixel_cells, screen_y, x, y, &mini);
         if x + MINI_BEE_WIDTH <= grid.cols && y < grid.rows {
             let frame = tick % 2;
-            let variant = match (mascot, v.state) {
-                (MascotKind::Bee, AgentState::Running) if frame == 0 => {
+            let variant = match (card, v.state) {
+                (CardMascot::Bee, AgentState::Running) if frame == 0 => {
                     SpriteVariant::MiniWorkerWorking0
                 }
-                (MascotKind::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking1,
-                (MascotKind::Bee, AgentState::Completed) => SpriteVariant::MiniWorkerWaiting,
-                (MascotKind::Bee, AgentState::Interrupted | AgentState::Unknown) => {
+                (CardMascot::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking1,
+                (CardMascot::Bee, AgentState::Completed) => SpriteVariant::MiniWorkerWaiting,
+                (CardMascot::Bee, AgentState::Interrupted | AgentState::Unknown) => {
                     SpriteVariant::MiniWorkerStopped
                 }
-                (MascotKind::Octopus, AgentState::Running) if frame == 0 => {
+                (CardMascot::Octopus, AgentState::Running) if frame == 0 => {
                     SpriteVariant::MiniOctopusWorking0
                 }
-                (MascotKind::Octopus, AgentState::Running) => SpriteVariant::MiniOctopusWorking1,
-                (MascotKind::Octopus, AgentState::Completed) => SpriteVariant::MiniOctopusWaiting,
-                (MascotKind::Octopus, AgentState::Interrupted | AgentState::Unknown) => {
+                (CardMascot::Octopus, AgentState::Running) => SpriteVariant::MiniOctopusWorking1,
+                (CardMascot::Octopus, AgentState::Completed) => SpriteVariant::MiniOctopusWaiting,
+                (CardMascot::Octopus, AgentState::Interrupted | AgentState::Unknown) => {
                     SpriteVariant::MiniOctopusStopped
+                }
+                (CardMascot::Monster, AgentState::Running) if frame == 0 => {
+                    SpriteVariant::MiniMonsterWorking0
+                }
+                (CardMascot::Monster, AgentState::Running) => SpriteVariant::MiniMonsterWorking1,
+                (CardMascot::Monster, AgentState::Completed) => SpriteVariant::MiniMonsterWaiting,
+                (CardMascot::Monster, AgentState::Interrupted | AgentState::Unknown) => {
+                    SpriteVariant::MiniMonsterStopped
+                }
+                (CardMascot::Robot, AgentState::Running) if frame == 0 => {
+                    SpriteVariant::MiniRobotWorking0
+                }
+                (CardMascot::Robot, AgentState::Running) => SpriteVariant::MiniRobotWorking1,
+                (CardMascot::Robot, AgentState::Completed) => SpriteVariant::MiniRobotWaiting,
+                (CardMascot::Robot, AgentState::Interrupted | AgentState::Unknown) => {
+                    SpriteVariant::MiniRobotStopped
                 }
             };
             sprite_placements.push(SpritePlacement {
@@ -1589,7 +2235,7 @@ impl<'a> PaneGraph<'a> {
         let text_x = x + MINI_BEE_WIDTH + 1;
         if w >= 14 {
             let badge_w = 2 + fixed_width(status_word);
-            let name_w = w - MINI_BEE_WIDTH - 1 - 1 - badge_w;
+            let name_w = w.saturating_sub(MINI_BEE_WIDTH + 1 + 1 + badge_w);
             let name = abbreviate(label, name_w);
             grid.write(text_x, y, &name);
             let nw = fixed_width(&name);
@@ -1608,6 +2254,7 @@ impl<'a> PaneGraph<'a> {
                 status_color,
                 running,
             );
+            MINI_BEE_WIDTH + 1 + nw + 1 + badge_w
         } else if w >= 6 {
             let reserve = if w >= 8 { 2 } else { 0 };
             let name = abbreviate(label, w - MINI_BEE_WIDTH - 1 - reserve);
@@ -1630,6 +2277,7 @@ impl<'a> PaneGraph<'a> {
                     running,
                 );
             }
+            MINI_BEE_WIDTH + 1 + nw + reserve
         } else if w >= 4 {
             let bx = x + MINI_BEE_WIDTH + 1;
             grid.write(bx, y, glyph);
@@ -1643,16 +2291,76 @@ impl<'a> PaneGraph<'a> {
                 status_color,
                 running,
             );
+            MINI_BEE_WIDTH + 2
+        } else {
+            MINI_BEE_WIDTH.min(w)
         }
     }
 
-    /// Renders a single mascot agent node card (Bee worker or Claude Octopus
-    /// subagent), or degraded compact/mark form, with its deterministic palette,
-    /// pixel-art sprite, and lifecycle state indicators.
+    /// Renders a 1-row non-mascot / passthrough mark in mascot-card sessions
+    /// (`□ <label> · <state>` dimmed, degrading cleanly with `w` down to `□`),
+    /// without a mascot sprite or animation. Returns the exact drawn width (`<= w`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_non_mascot_mark(
+        &self,
+        n: &Node<'_>,
+        x: usize,
+        y: usize,
+        w: usize,
+        screen_y: u16,
+        grid: &mut Grid,
+        highlights: &mut Vec<Highlight>,
+    ) -> usize {
+        let theme = &self.i.theme;
+        let (role, glyph) = if n.live {
+            (Role::Family(Family::from_model(n.v.model.as_deref())), "■")
+        } else {
+            (Role::Dim, "□")
+        };
+        let color = theme.color(role);
+        let label = passthrough_mark_label(n.v);
+        let text = if w < 4 {
+            glyph.to_owned()
+        } else if n.live {
+            let name = abbreviate(label.as_deref().unwrap_or("agent"), w - 2);
+            format!("{glyph} {name}")
+        } else {
+            let state = state_text(n.v.state);
+            match label.as_deref() {
+                Some(lbl) => {
+                    let suffix = format!(" · {state}");
+                    let suffix_w = fixed_width(&suffix);
+                    if w >= 2 + 2 + suffix_w {
+                        let name = abbreviate(lbl, w - 2 - suffix_w);
+                        format!("{glyph} {name}{suffix}")
+                    } else {
+                        let name = abbreviate(lbl, w - 2);
+                        format!("{glyph} {name}")
+                    }
+                }
+                None => {
+                    if w >= 2 + fixed_width(state) {
+                        format!("{glyph} {state}")
+                    } else {
+                        glyph.to_owned()
+                    }
+                }
+            }
+        };
+        let drawn = fixed_width(&text).min(w);
+        grid.write(x, y, &text);
+        push_highlight(highlights, screen_y, x, y, drawn, role, color, false);
+        drawn
+    }
+
+    /// Renders a single mascot agent node card (Swarm Bee worker, Antigravity
+    /// Monster regular subagent, or Claude Octopus subagent), or degraded
+    /// compact/mark form, with its deterministic vibrant palette, pixel-art
+    /// sprite, and lifecycle state indicators. Returns the exact drawn width (`<= w`).
     #[allow(clippy::too_many_arguments)]
     fn draw_mascot_agent_node(
         &self,
-        mascot: MascotKind,
+        card: CardMascot,
         n: &Node<'_>,
         stage: Stage,
         x: usize,
@@ -1663,11 +2371,11 @@ impl<'a> PaneGraph<'a> {
         highlights: &mut Vec<Highlight>,
         pixel_cells: &mut Vec<PixelCell>,
         sprite_placements: &mut Vec<SpritePlacement>,
-    ) {
+    ) -> usize {
         let v = n.v;
-        let label = mascot_node_label(mascot, v);
-        let palette_key = mascot_palette_key(mascot, v, &label);
-        let palette = mascot_agent_palette(mascot, v);
+        let label = card_mascot_label(card, v);
+        let palette_key = card_mascot_palette_key(card, v, &label);
+        let palette = card_mascot_palette(card, v);
         let accent = palette.accent;
         let (status_glyph, status_word, status_color) = worker_status_badge(v.state);
         let spinner_glyph;
@@ -1691,10 +2399,10 @@ impl<'a> PaneGraph<'a> {
                 };
                 grid.write(x, y, glyph);
                 push_highlight(highlights, screen_y, x, y, 1, role_for_node, accent, n.live);
-                return;
+                return 1;
             }
-            self.draw_mascot_mark(
-                mascot,
+            return self.draw_mascot_mark(
+                card,
                 n,
                 &label,
                 palette_key,
@@ -1706,7 +2414,6 @@ impl<'a> PaneGraph<'a> {
                 pixel_cells,
                 sprite_placements,
             );
-            return;
         }
 
         if stage == Stage::DescriptionOnly {
@@ -1755,7 +2462,7 @@ impl<'a> PaneGraph<'a> {
                 accent,
                 n.live,
             );
-            return;
+            return w;
         }
 
         if stage == Stage::NoName {
@@ -1786,16 +2493,30 @@ impl<'a> PaneGraph<'a> {
                     );
                 }
             }
-            let mini = match mascot {
-                MascotKind::Bee => render_mini_bee(
+            let mini = match card {
+                CardMascot::Bee => render_mini_bee(
                     BeeKind::Worker {
                         state: v.state,
                         tick: self.i.tick,
                     },
                     palette,
                 ),
-                MascotKind::Octopus => render_mini_octopus(
+                CardMascot::Octopus => render_mini_octopus(
                     OctopusKind::Agent {
+                        state: v.state,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                CardMascot::Monster => render_mini_monster(
+                    MonsterKind::Agent {
+                        state: v.state,
+                        tick: self.i.tick,
+                    },
+                    palette,
+                ),
+                CardMascot::Robot => render_mini_robot(
+                    RobotKind::Agent {
                         state: v.state,
                         tick: self.i.tick,
                     },
@@ -1805,26 +2526,46 @@ impl<'a> PaneGraph<'a> {
             write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1, &mini);
             if x + 2 + MINI_BEE_WIDTH <= grid.cols && y + 2 <= grid.rows {
                 let frame = self.i.tick % 2;
-                let variant = match (mascot, v.state) {
-                    (MascotKind::Bee, AgentState::Running) if frame == 0 => {
+                let variant = match (card, v.state) {
+                    (CardMascot::Bee, AgentState::Running) if frame == 0 => {
                         SpriteVariant::MiniWorkerWorking0
                     }
-                    (MascotKind::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking1,
-                    (MascotKind::Bee, AgentState::Completed) => SpriteVariant::MiniWorkerWaiting,
-                    (MascotKind::Bee, AgentState::Interrupted | AgentState::Unknown) => {
+                    (CardMascot::Bee, AgentState::Running) => SpriteVariant::MiniWorkerWorking1,
+                    (CardMascot::Bee, AgentState::Completed) => SpriteVariant::MiniWorkerWaiting,
+                    (CardMascot::Bee, AgentState::Interrupted | AgentState::Unknown) => {
                         SpriteVariant::MiniWorkerStopped
                     }
-                    (MascotKind::Octopus, AgentState::Running) if frame == 0 => {
+                    (CardMascot::Octopus, AgentState::Running) if frame == 0 => {
                         SpriteVariant::MiniOctopusWorking0
                     }
-                    (MascotKind::Octopus, AgentState::Running) => {
+                    (CardMascot::Octopus, AgentState::Running) => {
                         SpriteVariant::MiniOctopusWorking1
                     }
-                    (MascotKind::Octopus, AgentState::Completed) => {
+                    (CardMascot::Octopus, AgentState::Completed) => {
                         SpriteVariant::MiniOctopusWaiting
                     }
-                    (MascotKind::Octopus, AgentState::Interrupted | AgentState::Unknown) => {
+                    (CardMascot::Octopus, AgentState::Interrupted | AgentState::Unknown) => {
                         SpriteVariant::MiniOctopusStopped
+                    }
+                    (CardMascot::Monster, AgentState::Running) if frame == 0 => {
+                        SpriteVariant::MiniMonsterWorking0
+                    }
+                    (CardMascot::Monster, AgentState::Running) => {
+                        SpriteVariant::MiniMonsterWorking1
+                    }
+                    (CardMascot::Monster, AgentState::Completed) => {
+                        SpriteVariant::MiniMonsterWaiting
+                    }
+                    (CardMascot::Monster, AgentState::Interrupted | AgentState::Unknown) => {
+                        SpriteVariant::MiniMonsterStopped
+                    }
+                    (CardMascot::Robot, AgentState::Running) if frame == 0 => {
+                        SpriteVariant::MiniRobotWorking0
+                    }
+                    (CardMascot::Robot, AgentState::Running) => SpriteVariant::MiniRobotWorking1,
+                    (CardMascot::Robot, AgentState::Completed) => SpriteVariant::MiniRobotWaiting,
+                    (CardMascot::Robot, AgentState::Interrupted | AgentState::Unknown) => {
+                        SpriteVariant::MiniRobotStopped
                     }
                 };
                 sprite_placements.push(SpritePlacement {
@@ -1860,7 +2601,7 @@ impl<'a> PaneGraph<'a> {
                 accent,
                 n.live,
             );
-            return;
+            return w;
         }
 
         // Stage::Full — 4-line Swarm Worker Bee Card mirroring `main session` style.
@@ -1885,10 +2626,12 @@ impl<'a> PaneGraph<'a> {
         let pad = " ".repeat(prefix_len);
 
         // Interior row 0: `model:  <abbreviated-model>` (or `role:   swarm` / `kind:   <kind>`).
-        let (row0_label, row0_val) = match (mascot, v.model.as_deref()) {
+        let (row0_label, row0_val) = match (card, v.model.as_deref()) {
             (_, Some(m)) if !m.trim().is_empty() => ("model:", present_model(Some(m))),
-            (MascotKind::Bee, _) => ("role:", "swarm".to_owned()),
-            (MascotKind::Octopus, _) => ("kind:", octopus_kind_fallback(v)),
+            (CardMascot::Bee, _) => ("role:", "swarm".to_owned()),
+            (CardMascot::Octopus | CardMascot::Monster | CardMascot::Robot, _) => {
+                ("kind:", octopus_kind_fallback(v))
+            }
         };
         let mut r0 = LineBuilder::new();
         r0.fixed(&pad);
@@ -1899,9 +2642,12 @@ impl<'a> PaneGraph<'a> {
         abbreviated_data(&mut r0, &val0_text);
         let line0 = box_line(r0, interior, side);
 
-        // Interior row 1: in Octopus mode, `task:   <description>` if distinct from title;
+        // Interior row 1: for Octopus / Monster / Robot subagents, `task:   <description>` if distinct from title;
         // otherwise `status: <working|waiting|unknown>`.
-        let task_val = if mascot == MascotKind::Octopus {
+        let task_val = if matches!(
+            card,
+            CardMascot::Octopus | CardMascot::Monster | CardMascot::Robot
+        ) {
             octopus_task_value(v, &label)
         } else {
             None
@@ -1984,16 +2730,30 @@ impl<'a> PaneGraph<'a> {
         }
 
         // Overlay 5x2 half-block pixel-art sprite!
-        let sprite = match mascot {
-            MascotKind::Bee => render_bee(
+        let sprite = match card {
+            CardMascot::Bee => render_bee(
                 BeeKind::Worker {
                     state: v.state,
                     tick: self.i.tick,
                 },
                 palette,
             ),
-            MascotKind::Octopus => render_octopus(
+            CardMascot::Octopus => render_octopus(
                 OctopusKind::Agent {
+                    state: v.state,
+                    tick: self.i.tick,
+                },
+                palette,
+            ),
+            CardMascot::Monster => render_monster(
+                MonsterKind::Agent {
+                    state: v.state,
+                    tick: self.i.tick,
+                },
+                palette,
+            ),
+            CardMascot::Robot => render_robot(
+                RobotKind::Agent {
                     state: v.state,
                     tick: self.i.tick,
                 },
@@ -2004,22 +2764,38 @@ impl<'a> PaneGraph<'a> {
             write_sprite_row(grid, pixel_cells, screen_y, x + 2, y + 1 + r, row_glyphs);
         }
         if x + 2 + SPRITE_WIDTH <= grid.cols && y + 1 + SPRITE_HEIGHT <= grid.rows {
-            let variant = match (mascot, v.state) {
-                (MascotKind::Bee, AgentState::Running) if self.i.tick % 2 == 0 => {
+            let variant = match (card, v.state) {
+                (CardMascot::Bee, AgentState::Running) if self.i.tick % 2 == 0 => {
                     SpriteVariant::WorkerWorking0
                 }
-                (MascotKind::Bee, AgentState::Running) => SpriteVariant::WorkerWorking1,
-                (MascotKind::Bee, AgentState::Completed) => SpriteVariant::WorkerWaiting,
-                (MascotKind::Bee, AgentState::Interrupted | AgentState::Unknown) => {
+                (CardMascot::Bee, AgentState::Running) => SpriteVariant::WorkerWorking1,
+                (CardMascot::Bee, AgentState::Completed) => SpriteVariant::WorkerWaiting,
+                (CardMascot::Bee, AgentState::Interrupted | AgentState::Unknown) => {
                     SpriteVariant::WorkerStopped
                 }
-                (MascotKind::Octopus, AgentState::Running) if self.i.tick % 2 == 0 => {
+                (CardMascot::Octopus, AgentState::Running) if self.i.tick % 2 == 0 => {
                     SpriteVariant::OctopusAgentWorking0
                 }
-                (MascotKind::Octopus, AgentState::Running) => SpriteVariant::OctopusAgentWorking1,
-                (MascotKind::Octopus, AgentState::Completed) => SpriteVariant::OctopusAgentWaiting,
-                (MascotKind::Octopus, AgentState::Interrupted | AgentState::Unknown) => {
+                (CardMascot::Octopus, AgentState::Running) => SpriteVariant::OctopusAgentWorking1,
+                (CardMascot::Octopus, AgentState::Completed) => SpriteVariant::OctopusAgentWaiting,
+                (CardMascot::Octopus, AgentState::Interrupted | AgentState::Unknown) => {
                     SpriteVariant::OctopusAgentStopped
+                }
+                (CardMascot::Monster, AgentState::Running) if self.i.tick % 2 == 0 => {
+                    SpriteVariant::MonsterAgentWorking0
+                }
+                (CardMascot::Monster, AgentState::Running) => SpriteVariant::MonsterAgentWorking1,
+                (CardMascot::Monster, AgentState::Completed) => SpriteVariant::MonsterAgentWaiting,
+                (CardMascot::Monster, AgentState::Interrupted | AgentState::Unknown) => {
+                    SpriteVariant::MonsterAgentStopped
+                }
+                (CardMascot::Robot, AgentState::Running) if self.i.tick % 2 == 0 => {
+                    SpriteVariant::RobotAgentWorking0
+                }
+                (CardMascot::Robot, AgentState::Running) => SpriteVariant::RobotAgentWorking1,
+                (CardMascot::Robot, AgentState::Completed) => SpriteVariant::RobotAgentWaiting,
+                (CardMascot::Robot, AgentState::Interrupted | AgentState::Unknown) => {
+                    SpriteVariant::RobotAgentStopped
                 }
             };
             sprite_placements.push(SpritePlacement {
@@ -2033,6 +2809,7 @@ impl<'a> PaneGraph<'a> {
                 },
             });
         }
+        w
     }
 
     /// Renders a non-swarm helper subagent inside a Swarm session at `Stage::Full`
@@ -2322,38 +3099,36 @@ fn is_alive_swarm_worker(agent: &AgentView) -> bool {
     is_swarm_worker(agent) && agent.state != AgentState::Interrupted
 }
 
-/// Active Claude Code subagents displayed as Octopus cards: `Running` or `Unknown`.
-/// Finished (`Completed`) and stopped (`Interrupted`) agents stay out of the live tree
-/// unless needed as a dimmed dashed passthrough ancestor for an active descendant.
+/// Active Claude Code subagents displayed as Octopus cards: strictly `Running`.
+/// Finished (`Completed`), stopped (`Interrupted`), and stale/unknown (`Unknown`)
+/// agents stay out of the live tree unless needed as a dimmed dashed passthrough
+/// ancestor for a `Running` descendant.
 fn is_active_octopus_agent(agent: &AgentView) -> bool {
-    matches!(agent.state, AgentState::Running | AgentState::Unknown)
+    agent.state == AgentState::Running
 }
 
-fn is_mascot_card_node(mascot: MascotKind, agent: &AgentView) -> bool {
-    match mascot {
-        MascotKind::Bee => is_alive_swarm_worker(agent),
-        MascotKind::Octopus => is_active_octopus_agent(agent),
+fn card_mascot_label(card: CardMascot, agent: &AgentView) -> String {
+    match card {
+        CardMascot::Bee => worker_label(agent),
+        CardMascot::Octopus | CardMascot::Monster | CardMascot::Robot => octopus_label(agent),
     }
 }
 
-fn mascot_node_label(mascot: MascotKind, agent: &AgentView) -> String {
-    match mascot {
-        MascotKind::Bee => worker_label(agent),
-        MascotKind::Octopus => octopus_label(agent),
+fn card_mascot_palette_key<'a>(card: CardMascot, agent: &'a AgentView, label: &'a str) -> &'a str {
+    match card {
+        CardMascot::Bee => label,
+        CardMascot::Octopus => octopus_palette_key(agent),
+        CardMascot::Monster => monster_palette_key(agent),
+        CardMascot::Robot => robot_palette_key(agent),
     }
 }
 
-fn mascot_palette_key<'a>(mascot: MascotKind, agent: &'a AgentView, label: &'a str) -> &'a str {
-    match mascot {
-        MascotKind::Bee => label,
-        MascotKind::Octopus => octopus_palette_key(agent),
-    }
-}
-
-fn mascot_agent_palette(mascot: MascotKind, agent: &AgentView) -> BeePalette {
-    match mascot {
-        MascotKind::Bee => effective_worker_palette(&worker_label(agent), agent.state),
-        MascotKind::Octopus => effective_octopus_palette(agent),
+fn card_mascot_palette(card: CardMascot, agent: &AgentView) -> BeePalette {
+    match card {
+        CardMascot::Bee => effective_worker_palette(&worker_label(agent), agent.state),
+        CardMascot::Octopus => effective_octopus_palette(agent),
+        CardMascot::Monster => effective_monster_palette(agent),
+        CardMascot::Robot => effective_robot_palette(agent),
     }
 }
 
@@ -2372,6 +3147,49 @@ fn octopus_task_value(agent: &AgentView, title: &str) -> Option<String> {
         .as_deref()
         .map(|d| sanitize(d).trim().to_owned())
         .filter(|d| !d.is_empty() && d != title)
+}
+
+/// Human-readable label for a non-mascot / passthrough 1-row mark in mascot mode:
+/// sanitized description, falling back to kind (ignoring blank strings).
+fn passthrough_mark_label(agent: &AgentView) -> Option<String> {
+    [agent.description.as_deref(), agent.kind.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(|s| sanitize(s).trim().to_owned())
+        .find(|s| !s.is_empty())
+}
+
+/// Distributes `budget` cells across `natural.len()` columns for `Stage::Mark`,
+/// giving each column at least 1 cell and at most its natural width `natural[c]`.
+fn distribute_mark_column_widths(natural: &[usize], budget: usize) -> Vec<usize> {
+    let n = natural.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut widths = vec![1usize; n];
+    let mut rem = budget.saturating_sub(n);
+    while rem > 0 {
+        let needy = widths
+            .iter()
+            .zip(natural)
+            .filter(|&(w, nat)| *w < *nat)
+            .count();
+        if needy == 0 {
+            break;
+        }
+        let step = (rem / needy).max(1);
+        for (w, &nat) in widths.iter_mut().zip(natural) {
+            if rem == 0 {
+                break;
+            }
+            if *w < nat {
+                let add = step.min(nat - *w).min(rem);
+                *w += add;
+                rem -= add;
+            }
+        }
+    }
+    widths
 }
 
 /// All agent IDs to retain in Swarm mode: every running agent (both swarm
@@ -2393,9 +3211,9 @@ fn swarm_keep_set(tree: &Tree) -> BTreeSet<AgentId> {
     keep
 }
 
-/// All agent IDs to retain in Claude Octopus mode: every active agent
-/// (`Running` or `Unknown`) plus all of their ancestors (preserving finished or
-/// stopped parents solely as passthroughs when they still have active descendants).
+/// All agent IDs to retain in Claude Octopus mode: every `Running` agent plus
+/// all of their ancestors (preserving finished, stopped, or unknown parents
+/// solely as passthroughs when they still have `Running` descendants).
 fn octopus_keep_set(tree: &Tree) -> BTreeSet<AgentId> {
     let mut keep = BTreeSet::new();
     for agent in tree.agents() {
@@ -2436,7 +3254,7 @@ fn descend<'a>(
         let target = match mascot {
             None => live,
             Some(MascotKind::Bee) => live || is_alive_swarm_worker(child),
-            Some(MascotKind::Octopus) => is_active_octopus_agent(child),
+            Some(MascotKind::Octopus | MascotKind::Robot) => is_active_octopus_agent(child),
         };
         let idx = out.len();
         out.push(Node {
@@ -2466,12 +3284,22 @@ fn root_mini_variant(style: RootStyle, busy: bool, tick: u64) -> SpriteVariant {
     match (style, busy) {
         (RootStyle::Mascot(MascotKind::Bee), _) => SpriteVariant::MiniQueen,
         (RootStyle::Mascot(MascotKind::Octopus), _) => SpriteVariant::MiniOctopusLead,
-        (RootStyle::Solo(SoloRootIcon::Gemini), _) => SpriteVariant::MiniGeminiLogo,
+        (RootStyle::Mascot(MascotKind::Robot), _) => SpriteVariant::MiniRobotLead,
+        (RootStyle::Solo(SoloRootIcon::Gemini), true) if tick % 2 == 0 => {
+            SpriteVariant::MiniMonsterWorking0
+        }
+        (RootStyle::Solo(SoloRootIcon::Gemini), true) => SpriteVariant::MiniMonsterWorking1,
+        (RootStyle::Solo(SoloRootIcon::Gemini), false) => SpriteVariant::MiniMonsterWaiting,
         (RootStyle::Solo(SoloRootIcon::Claude), true) if tick % 2 == 0 => {
             SpriteVariant::MiniOctopusWorking0
         }
         (RootStyle::Solo(SoloRootIcon::Claude), true) => SpriteVariant::MiniOctopusWorking1,
         (RootStyle::Solo(SoloRootIcon::Claude), false) => SpriteVariant::MiniOctopusWaiting,
+        (RootStyle::Solo(SoloRootIcon::OpenCode), true) if tick % 2 == 0 => {
+            SpriteVariant::MiniRobotWorking0
+        }
+        (RootStyle::Solo(SoloRootIcon::OpenCode), true) => SpriteVariant::MiniRobotWorking1,
+        (RootStyle::Solo(SoloRootIcon::OpenCode), false) => SpriteVariant::MiniRobotWaiting,
     }
 }
 
@@ -2479,14 +3307,13 @@ fn natural_root_style_width(s: &MainSession, style: RootStyle) -> usize {
     let title_w = match style {
         RootStyle::Mascot(MascotKind::Bee) => 21,
         RootStyle::Mascot(MascotKind::Octopus) => 16,
+        RootStyle::Mascot(MascotKind::Robot) => 18,
         RootStyle::Solo(_) => 18,
     };
     let prefix_and_borders = 2 + 1 + SPRITE_WIDTH + 2 + 1;
     let model_w =
         prefix_and_borders + VALUE_COLUMN + fixed_width(&present_model(s.model.as_deref()));
-    let advisor_w = s
-        .advisor
-        .as_deref()
+    let advisor_w = displayed_advisor(s)
         .map(|a| prefix_and_borders + VALUE_COLUMN + fixed_width(&present_model(Some(a))))
         .unwrap_or(0);
     let effort_w = match s.effort.as_deref() {
@@ -2533,6 +3360,23 @@ fn field(m: &mut LineBuilder, label: &str) {
 fn field_at(m: &mut LineBuilder, label: &str, col: usize) {
     let missing = col.saturating_sub(fixed_width(label));
     m.fixed(label).fixed(&" ".repeat(missing));
+}
+
+/// Advisor model displayed in the root box: omitted when absent, empty, or
+/// identical to the main session's `model` (avoiding redundant `model: opus-5.5`
+/// + `advisor: opus-5.5` rows and keeping root height aligned at 4 rows).
+fn displayed_advisor(s: &MainSession) -> Option<&str> {
+    let adv = s
+        .advisor
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())?;
+    if let Some(model) = s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        if adv == model || abbreviate_model(adv) == abbreviate_model(model) {
+            return None;
+        }
+    }
+    Some(adv)
 }
 
 /// Model as it appears in the box: abbreviated if it matches the known pattern,
@@ -2773,6 +3617,34 @@ fn admit(nodes: &[Node<'_>], columns: usize, h: usize, lines: usize, swarm: bool
     admitted
 }
 
+/// Distributes admitted nodes of a 1-level fan-out across `wrap_cols` parallel
+/// columns in deterministic priority order (`Running` first in mascot mode),
+/// balancing counts (`ceil(N / wrap_cols)` in the earliest columns, e.g. 6 -> 3+3,
+/// 7 -> 4+3, 9 -> 3+3+3).
+fn partition_wrapped_columns(
+    nodes: &[Node<'_>],
+    admitted: &[bool],
+    wrap_cols: usize,
+    mascot: bool,
+) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..nodes.len()).filter(|&u| admitted[u]).collect();
+    if mascot {
+        order.sort_by_key(|&u| (swarm_priority(nodes[u].v.state), u));
+    }
+    let total = order.len();
+    let cols = wrap_cols.min(total).max(1);
+    let base = total / cols;
+    let rem = total % cols;
+    let mut out = Vec::with_capacity(cols);
+    let mut cursor = 0;
+    for c in 0..cols {
+        let count = base + usize::from(c < rem);
+        out.push(order[cursor..cursor + count].to_vec());
+        cursor += count;
+    }
+    out
+}
+
 struct Positions {
     /// Top line of each admitted node (relative to the graph region).
     y: Vec<usize>,
@@ -2927,6 +3799,34 @@ impl Grid {
         }
     }
 
+    /// Rightmost occupied cell column across all rows (matching `lines()`, which trims trailing spaces).
+    fn content_width(&self) -> u16 {
+        let mut max_col = 0usize;
+        for y in 0..self.rows {
+            let row = &self.cells[y * self.cols..(y + 1) * self.cols];
+            let mut x = self.cols;
+            while x > 0 {
+                x -= 1;
+                let mut head = x;
+                while head > 0 && matches!(row[head], Cell::Cont) {
+                    head -= 1;
+                }
+                let blank = match &row[head] {
+                    Cell::Empty => true,
+                    Cell::C(c) => c.is_whitespace(),
+                    Cell::G(g) => g.trim().is_empty(),
+                    Cell::Cont => true,
+                };
+                if !blank {
+                    max_col = max_col.max(x + 1);
+                    break;
+                }
+                x = head;
+            }
+        }
+        max_col.min(u16::MAX as usize) as u16
+    }
+
     fn lines(&self) -> Vec<String> {
         (0..self.rows)
             .map(|y| {
@@ -2943,5 +3843,91 @@ impl Grid {
                 s
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_center_delta_handles_bounds_edges_and_non_zero_min_y() {
+        assert_eq!(vertical_center_delta(None, 28), 0);
+        assert_eq!(vertical_center_delta(Some((0, 10)), 28), 9);
+        assert_eq!(vertical_center_delta(Some((0, 10)), 29), 9);
+        // Content fills or exceeds available height -> 0.
+        assert_eq!(vertical_center_delta(Some((0, 28)), 28), 0);
+        assert_eq!(vertical_center_delta(Some((0, 30)), 28), 0);
+        // Non-zero min_y below target shifts up, above target shifts down.
+        assert_eq!(vertical_center_delta(Some((2, 12)), 28), 7);
+        assert_eq!(vertical_center_delta(Some((12, 15)), 20), -4);
+    }
+
+    #[test]
+    fn partition_wrapped_columns_balances_evenly_and_prioritizes_running_in_mascot_mode() {
+        let make_node = |id: &str, state: AgentState| -> AgentView {
+            AgentView {
+                id: AgentId::new(id),
+                state,
+                kind: Some("swarm".into()),
+                description: None,
+                model: None,
+                depth: 1,
+                parent: Parent::Session,
+                assumed_parent: false,
+                start: None,
+                activity: 0,
+            }
+        };
+        let specs = [
+            make_node("w0", AgentState::Completed),
+            make_node("w1", AgentState::Running),
+            make_node("w2", AgentState::Completed),
+            make_node("w3", AgentState::Running),
+            make_node("w4", AgentState::Running),
+            make_node("w5", AgentState::Completed),
+            make_node("w6", AgentState::Running),
+        ];
+        let nodes: Vec<Node<'_>> = specs
+            .iter()
+            .map(|v| Node {
+                v,
+                parent: None,
+                children: Vec::new(),
+                column: 1,
+                live: v.state == AgentState::Running,
+                target: true,
+            })
+            .collect();
+
+        // 6 admitted across 2 columns -> 3 + 3.
+        let adm6 = [true, true, true, true, true, true, false];
+        let b6 = partition_wrapped_columns(&nodes, &adm6, 2, false);
+        assert_eq!(b6, vec![vec![0, 1, 2], vec![3, 4, 5]]);
+
+        // 7 admitted across 2 columns -> 4 + 3, with Running prioritized in mascot mode.
+        let adm7 = [true; 7];
+        let b7_mascot = partition_wrapped_columns(&nodes, &adm7, 2, true);
+        assert_eq!(b7_mascot, vec![vec![1, 3, 4, 6], vec![0, 2, 5]]);
+
+        // 7 admitted across 3 columns -> 3 + 2 + 2.
+        let b7_3 = partition_wrapped_columns(&nodes, &adm7, 3, false);
+        assert_eq!(b7_3, vec![vec![0, 1, 2], vec![3, 4], vec![5, 6]]);
+    }
+
+    #[test]
+    fn distribute_mark_column_widths_hugs_natural_widths_and_splits_tight_budgets() {
+        assert_eq!(distribute_mark_column_widths(&[], 40), Vec::<usize>::new());
+        // Plenty of budget -> exact natural widths, never bloated to MAX_MARK_MASCOT_WIDTH.
+        assert_eq!(distribute_mark_column_widths(&[6, 21], 80), vec![6, 21]);
+        assert_eq!(
+            distribute_mark_column_widths(&[1, 21, 14], 80),
+            vec![1, 21, 14]
+        );
+        // Tight budget -> small column gets its full natural width, surplus flows to wider column.
+        assert_eq!(distribute_mark_column_widths(&[6, 21], 20), vec![6, 14]);
+        // Ultra-tight budget -> every column keeps at least 1 cell.
+        assert_eq!(distribute_mark_column_widths(&[20, 20], 2), vec![1, 1]);
+        assert_eq!(distribute_mark_column_widths(&[20, 20], 11), vec![6, 5]);
     }
 }

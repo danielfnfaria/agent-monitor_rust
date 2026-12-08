@@ -18,4 +18,4 @@ pub use ids::{AgentId, MessageId, SessionId, ToolUseId};
 pub use log::{Log, LogEntry, LogKind};
 pub use session::{Turn, session_busy};
 pub use state::state;
-pub use tree::{AgentView, Call, Counts, LivePath, Parent, Tree};
+pub use tree::{AgentView, Call, Counts, LivePath, Parent, Resolutions, SubagentResolution, Tree};

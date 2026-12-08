@@ -241,11 +241,148 @@ fn ctrl_c_as_a_key_restores_the_terminal() {
 }
 
 #[test]
-fn external_sigint_and_sigterm_restore_the_terminal() {
-    for (signal, code) in [("INT", 130), ("TERM", 143)] {
+fn esc_key_restores_the_terminal_with_code_zero() {
+    let r = run_in_pty(&bin_normal(), Attack::Keys(b"\x1b"), false);
+    assert_eq!(r.code, Some(0));
+    check_terminal_restored(&r);
+}
+
+#[test]
+fn external_sigint_sigterm_and_sighup_restore_the_terminal() {
+    for (signal, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
         let r = run_in_pty(&bin_normal(), Attack::Signal(signal), false);
         assert_eq!(r.code, Some(code), "SIG{signal}");
         check_terminal_restored(&r);
+    }
+}
+
+#[test]
+fn closing_pty_master_exits_promptly_without_spinning_cpu() {
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    for with_ctty in [false, true] {
+        let tmp = TempDir::new();
+        let transcript = copy_session(&tmp, "session_basic");
+        let dir = tmp.path();
+
+        let (mut master_fd, mut slave_fd) = (-1, -1);
+        let mut ws = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid pointers for `openpty(3)`.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut ws,
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        // Mark master CLOEXEC so the child does not inherit the master side of its own PTY.
+        // SAFETY: `master_fd` is a valid open file descriptor.
+        assert_eq!(
+            unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0,
+            "fcntl F_SETFD FD_CLOEXEC on master failed"
+        );
+        // SAFETY: `openpty` returned owned descriptors.
+        let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        let slave_in = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+        let slave_out = slave_in.try_clone().expect("clone slave stdout");
+        let slave_err = slave_in.try_clone().expect("clone slave stderr");
+
+        let mut cmd = Command::new(bin_normal());
+        cmd.arg("--file")
+            .arg(&transcript)
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env_remove("NO_COLOR")
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+        // SAFETY: only async-signal-safe syscalls (`setsid`, `ioctl`) run in `pre_exec`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if with_ctty && libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn agent-monitor in pty");
+
+        // Read until the panel has taken over the terminal (ENTER_SEQUENCE).
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let wait_enter = Instant::now() + Duration::from_secs(10);
+        while !String::from_utf8_lossy(&captured).contains(ENTER_SEQUENCE)
+            && Instant::now() < wait_enter
+        {
+            let mut pfd = libc::pollfd {
+                fd: std::os::unix::io::AsRawFd::as_raw_fd(&master),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single `pollfd`.
+            if unsafe { libc::poll(&mut pfd, 1, 50) } > 0 && pfd.revents & libc::POLLIN != 0 {
+                match master.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => captured.extend_from_slice(&chunk[..n]),
+                }
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&captured).contains(ENTER_SEQUENCE),
+            "panel did not enter alt screen (with_ctty={with_ctty})"
+        );
+        // Drain initial frame output briefly so the process is settled in `event_loop::wait`.
+        let drain_until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < drain_until {
+            let mut pfd = libc::pollfd {
+                fd: std::os::unix::io::AsRawFd::as_raw_fd(&master),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid single `pollfd`.
+            if unsafe { libc::poll(&mut pfd, 1, 20) } > 0
+                && pfd.revents & libc::POLLIN != 0
+                && matches!(master.read(&mut chunk), Ok(0) | Err(_))
+            {
+                break;
+            }
+        }
+
+        // Close the master PTY (simulating closing the terminal window / tab).
+        drop(master);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(s) = child.try_wait().expect("try_wait") {
+                break Some(s);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let status = status.unwrap_or_else(|| {
+            panic!("agent-monitor hung after PTY master closed (with_ctty={with_ctty})")
+        });
+        assert!(
+            matches!(status.code(), Some(1 | 129)),
+            "unexpected exit status {status:?} (with_ctty={with_ctty})"
+        );
     }
 }
 

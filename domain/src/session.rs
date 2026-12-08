@@ -33,7 +33,8 @@ impl Turn {
             Event::SessionStart { .. }
             | Event::ToolResult { .. }
             | Event::SubagentEnd { .. }
-            | Event::SessionColor { .. } => {}
+            | Event::SessionColor { .. }
+            | Event::SessionTitle { .. } => {}
         }
     }
 }
@@ -100,6 +101,7 @@ mod tests {
             tool_use: ToolUseId::new("t"),
             name: "Bash".into(),
             argument: None,
+            model: None,
             message: None,
             tokens: None,
         }

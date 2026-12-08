@@ -12,7 +12,7 @@ use crate::event::{Event, SessionColor, SessionPlatform, Tokens};
 use crate::ids::{AgentId, MessageId, SessionId, ToolUseId};
 use crate::log::{DEFAULT_CAP, Log, LogKind};
 use crate::session::{Turn, session_busy};
-use crate::tree::{Call, Tree};
+use crate::tree::{Call, Resolutions, Tree};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +28,11 @@ pub struct SessionState {
     advisor: Option<String>,
     /// Color from `/color`; `None` = the user never chose one.
     session_color: Option<SessionColor>,
+    /// Explicit `/rename` title (`custom-title` / `agent-name` in Claude Code).
+    /// Always takes precedence over `auto_title`, even if `auto_title` arrives later.
+    custom_title: Option<String>,
+    /// Automatic title (`ai-title` in Claude Code, `swarm { action: "title" }` in Antigravity).
+    auto_title: Option<String>,
     turn: Turn,
     /// Totals per origin; the session total is the sum.
     tokens: HashMap<Origin, Tokens>,
@@ -36,7 +41,10 @@ pub struct SessionState {
     seen_messages: HashMap<Origin, HashSet<MessageId>>,
     unrecognized: HashMap<Origin, u64>,
     activity: HashMap<AgentId, u64>,
+    /// Latest resolved model observed directly in each subagent's own transcript.
+    agent_models: HashMap<AgentId, String>,
     calls: HashMap<ToolUseId, Call>,
+    resolutions: Resolutions,
     log: Log,
 }
 
@@ -58,12 +66,16 @@ impl SessionState {
             effort: None,
             advisor: None,
             session_color: None,
+            custom_title: None,
+            auto_title: None,
             turn: Turn::new(),
             tokens: HashMap::new(),
             seen_messages: HashMap::new(),
             unrecognized: HashMap::new(),
             activity: HashMap::new(),
+            agent_models: HashMap::new(),
             calls: HashMap::new(),
+            resolutions: Resolutions::default(),
             log: Log::with_cap(log_cap),
         }
     }
@@ -99,6 +111,12 @@ impl SessionState {
     pub fn session_color(&self) -> Option<&SessionColor> {
         self.session_color.as_ref()
     }
+    /// Effective session or swarm title recorded in the transcript; `None` if never set.
+    /// Explicit `/rename` titles (`custom-title` / `agent-name`) always beat automatic titles
+    /// (`ai-title` / `swarm title`).
+    pub fn session_title(&self) -> Option<&str> {
+        self.custom_title.as_deref().or(self.auto_title.as_deref())
+    }
     pub fn turn(&self) -> &Turn {
         &self.turn
     }
@@ -108,8 +126,14 @@ impl SessionState {
     pub fn calls(&self) -> &HashMap<ToolUseId, Call> {
         &self.calls
     }
+    pub fn resolutions(&self) -> &Resolutions {
+        &self.resolutions
+    }
     pub fn activity(&self) -> &HashMap<AgentId, u64> {
         &self.activity
+    }
+    pub fn agent_models(&self) -> &HashMap<AgentId, String> {
+        &self.agent_models
     }
 
     /// Session token totals: sum of the origins, each `message.id` once.
@@ -143,6 +167,7 @@ impl SessionState {
         self.seen_messages.remove(origin);
         self.unrecognized.remove(origin);
         self.calls.retain(|_, c| &c.origin != origin);
+        self.resolutions.discard_origin(origin);
         self.log.discard_origin(origin);
         match origin {
             Origin::Main => {
@@ -155,10 +180,13 @@ impl SessionState {
                 self.effort = None;
                 self.advisor = None;
                 self.session_color = None;
+                self.custom_title = None;
+                self.auto_title = None;
                 self.turn = Turn::new();
             }
             Origin::Subagent(id) => {
                 self.activity.remove(id);
+                self.agent_models.remove(id);
             }
         }
     }
@@ -207,10 +235,23 @@ impl SessionState {
                 message,
                 tokens,
             } => {
-                if main {
-                    self.model = model.clone();
-                    self.effort = effort.clone();
-                    self.advisor = advisor.clone();
+                let real_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !(m.is_empty() || m.starts_with('<') && m.ends_with('>')));
+                match origin {
+                    Origin::Main => {
+                        if let Some(m) = real_model {
+                            self.model = Some(m.to_owned());
+                        }
+                        self.effort = effort.clone();
+                        self.advisor = advisor.clone();
+                    }
+                    Origin::Subagent(id) => {
+                        if let Some(m) = real_model {
+                            self.agent_models.insert(id.clone(), m.to_owned());
+                        }
+                    }
                 }
                 self.count(origin, message.as_ref(), tokens.as_ref());
                 let text = match model {
@@ -224,10 +265,25 @@ impl SessionState {
                 timestamp,
                 name,
                 argument,
+                model,
                 message,
                 tokens,
                 ..
             } => {
+                if let Some(m) = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !(m.is_empty() || m.starts_with('<') && m.ends_with('>')))
+                {
+                    match origin {
+                        Origin::Main => {
+                            self.model = Some(m.to_owned());
+                        }
+                        Origin::Subagent(id) => {
+                            self.agent_models.insert(id.clone(), m.to_owned());
+                        }
+                    }
+                }
                 self.count(origin, message.as_ref(), tokens.as_ref());
                 // Tool name and, when there is one, the argument preview.
                 let text = match argument {
@@ -274,13 +330,26 @@ impl SessionState {
                 self.log
                     .insert(*timestamp, origin.clone(), LogKind::Agent, &text);
             }
-            Event::SubagentEnd { timestamp, .. } => {
-                self.log.insert(
-                    *timestamp,
+            Event::SubagentEnd {
+                timestamp,
+                tool_use,
+                agent,
+                interrupted,
+            } => {
+                self.resolutions.record(
                     origin.clone(),
-                    LogKind::AgentEnd,
-                    "subagent done",
+                    *timestamp,
+                    tool_use.as_ref(),
+                    agent.as_ref(),
+                    *interrupted,
                 );
+                let text = if *interrupted {
+                    "subagent stopped"
+                } else {
+                    "subagent done"
+                };
+                self.log
+                    .insert(*timestamp, origin.clone(), LogKind::AgentEnd, text);
             }
             Event::TurnEnd { timestamp } => {
                 self.log
@@ -296,6 +365,19 @@ impl SessionState {
                 // (still no `SessionStart`) there is no way to check, so ignore.
                 if main && self.session.as_ref() == Some(session) {
                     self.session_color = Some(color.clone());
+                }
+            }
+            Event::SessionTitle {
+                session,
+                title,
+                explicit,
+            } => {
+                if main && !title.is_empty() && self.session.as_ref() == Some(session) {
+                    if *explicit {
+                        self.custom_title = Some(title.clone());
+                    } else {
+                        self.auto_title = Some(title.clone());
+                    }
                 }
             }
         }
@@ -332,7 +414,15 @@ impl SessionState {
 
     /// Agent tree derived this round from the nodes on disk.
     pub fn tree(&self, nodes: &[AgentNode], now: DateTime<Utc>, interval: TimeDelta) -> Tree {
-        Tree::build(nodes, &self.calls, &self.activity, now, interval)
+        Tree::build_with_resolutions(
+            nodes,
+            &self.calls,
+            &self.resolutions,
+            &self.agent_models,
+            &self.activity,
+            now,
+            interval,
+        )
     }
 }
 
@@ -527,5 +617,435 @@ mod tests {
         assert_eq!(e.platform(), Some(SessionPlatform::Antigravity));
         e.discard_origin(&Origin::Main);
         assert_eq!(e.platform(), None);
+    }
+
+    #[test]
+    fn subagent_end_resolves_agent_without_finished_meta_both_hot_and_cold() {
+        use crate::agent::{AgentMeta, AgentState};
+
+        let mut e = SessionState::default();
+        e.apply(&Origin::Main, &start("s1"));
+        // Resolved by AgentId + ToolUseId (completed).
+        e.apply(
+            &Origin::Main,
+            &Event::SubagentEnd {
+                timestamp: t(100),
+                tool_use: Some(ToolUseId::new("toolu_sync")),
+                agent: Some(AgentId::new("sync_done")),
+                interrupted: false,
+            },
+        );
+        // Resolved by AgentId only (async <task-notification> failed/interrupted).
+        e.apply(
+            &Origin::Main,
+            &Event::SubagentEnd {
+                timestamp: t(120),
+                tool_use: None,
+                agent: Some(AgentId::new("async_fail")),
+                interrupted: true,
+            },
+        );
+        // Resolved by ToolUseId only.
+        e.apply(
+            &Origin::Main,
+            &Event::SubagentEnd {
+                timestamp: t(110),
+                tool_use: Some(ToolUseId::new("toolu_only")),
+                agent: None,
+                interrupted: false,
+            },
+        );
+
+        let make_node = |id: &str, tool: Option<&str>, mtime: DateTime<Utc>| AgentNode {
+            id: AgentId::new(id),
+            meta: Some(AgentMeta {
+                kind: Some("Explore".into()),
+                description: None,
+                tool_use_id: tool.map(ToolUseId::new),
+                depth: None,
+                parent: None,
+                model: None,
+                finished: None,
+                stopped_by_user: None,
+            }),
+            meta_mtime: Some(mtime),
+            transcript_mtime: Some(mtime),
+        };
+
+        let nodes = vec![
+            // Finished right at t(100), plus tiny 1s flush jitter within tolerance.
+            make_node("sync_done", Some("toolu_sync"), t(101)),
+            make_node("async_fail", None, t(119)),
+            make_node("by_tool_only", Some("toolu_only"), t(109)),
+            make_node("still_running", None, t(125)),
+        ];
+
+        // While hot (now = t(130), interval = 300s): ended agents are already resolved.
+        let hot_tree = e.tree(&nodes, t(130), TimeDelta::seconds(300));
+        assert_eq!(
+            hot_tree.agent(&AgentId::new("sync_done")).map(|a| a.state),
+            Some(AgentState::Completed)
+        );
+        assert_eq!(
+            hot_tree.agent(&AgentId::new("async_fail")).map(|a| a.state),
+            Some(AgentState::Interrupted)
+        );
+        assert_eq!(
+            hot_tree
+                .agent(&AgentId::new("by_tool_only"))
+                .map(|a| a.state),
+            Some(AgentState::Completed)
+        );
+        assert_eq!(
+            hot_tree
+                .agent(&AgentId::new("still_running"))
+                .map(|a| a.state),
+            Some(AgentState::Running)
+        );
+
+        // Long after 5 min (now = t(10_000)): ended agents stay Completed/Interrupted, NOT Unknown!
+        let cold_tree = e.tree(&nodes, t(10_000), TimeDelta::seconds(300));
+        assert_eq!(
+            cold_tree.agent(&AgentId::new("sync_done")).map(|a| a.state),
+            Some(AgentState::Completed)
+        );
+        assert_eq!(
+            cold_tree
+                .agent(&AgentId::new("async_fail"))
+                .map(|a| a.state),
+            Some(AgentState::Interrupted)
+        );
+        assert_eq!(
+            cold_tree
+                .agent(&AgentId::new("by_tool_only"))
+                .map(|a| a.state),
+            Some(AgentState::Completed)
+        );
+        assert_eq!(
+            cold_tree
+                .agent(&AgentId::new("still_running"))
+                .map(|a| a.state),
+            Some(AgentState::Unknown)
+        );
+
+        // Log distinguishes completed vs interrupted.
+        let log_texts: Vec<&str> = e.log().entries().map(|entry| entry.text.as_str()).collect();
+        assert!(log_texts.contains(&"subagent done"));
+        assert!(log_texts.contains(&"subagent stopped"));
+    }
+
+    #[test]
+    fn resumed_subagent_returns_to_running_after_earlier_subagent_end() {
+        use crate::agent::{AgentMeta, AgentState};
+
+        let mut e = SessionState::default();
+        e.apply(&Origin::Main, &start("s1"));
+        e.apply(
+            &Origin::Main,
+            &Event::SubagentEnd {
+                timestamp: t(100),
+                tool_use: Some(ToolUseId::new("toolu_1")),
+                agent: Some(AgentId::new("a1")),
+                interrupted: false,
+            },
+        );
+
+        // Agent gets resumed at t(150): transcript_mtime > t(100) + RESOLUTION_TOLERANCE.
+        let resumed = vec![AgentNode {
+            id: AgentId::new("a1"),
+            meta: Some(AgentMeta {
+                kind: Some("Explore".into()),
+                description: None,
+                tool_use_id: Some(ToolUseId::new("toolu_1")),
+                depth: None,
+                parent: None,
+                model: None,
+                finished: None,
+                stopped_by_user: None,
+            }),
+            meta_mtime: Some(t(95)),
+            transcript_mtime: Some(t(150)),
+        }];
+        let tree = e.tree(&resumed, t(160), TimeDelta::seconds(300));
+        assert_eq!(
+            tree.agent(&AgentId::new("a1")).map(|a| a.state),
+            Some(AgentState::Running),
+            "Pitfall #2: resumed subagent must return to Running despite earlier SubagentEnd"
+        );
+
+        // When the resumed subagent finishes a second time at t(200), the newer resolution wins.
+        e.apply(
+            &Origin::Main,
+            &Event::SubagentEnd {
+                timestamp: t(200),
+                tool_use: None,
+                agent: Some(AgentId::new("a1")),
+                interrupted: false,
+            },
+        );
+        let tree_after = e.tree(&resumed, t(1_000), TimeDelta::seconds(300));
+        assert_eq!(
+            tree_after.agent(&AgentId::new("a1")).map(|a| a.state),
+            Some(AgentState::Completed)
+        );
+    }
+
+    #[test]
+    fn discard_origin_clears_only_that_origins_subagent_resolutions() {
+        use crate::agent::AgentState;
+
+        let mut e = SessionState::default();
+        e.apply(&Origin::Main, &start("s1"));
+        e.apply(
+            &Origin::Main,
+            &Event::SubagentEnd {
+                timestamp: t(100),
+                tool_use: None,
+                agent: Some(AgentId::new("from_main")),
+                interrupted: false,
+            },
+        );
+        e.apply(
+            &Origin::Subagent(AgentId::new("parent_sub")),
+            &Event::SubagentEnd {
+                timestamp: t(100),
+                tool_use: None,
+                agent: Some(AgentId::new("from_sub")),
+                interrupted: false,
+            },
+        );
+
+        e.discard_origin(&Origin::Main);
+
+        let nodes = vec![
+            AgentNode {
+                id: AgentId::new("from_main"),
+                meta: None,
+                meta_mtime: None,
+                transcript_mtime: Some(t(90)),
+            },
+            AgentNode {
+                id: AgentId::new("from_sub"),
+                meta: None,
+                meta_mtime: None,
+                transcript_mtime: Some(t(90)),
+            },
+        ];
+        let tree = e.tree(&nodes, t(1_000), TimeDelta::seconds(300));
+        assert_eq!(
+            tree.agent(&AgentId::new("from_main")).map(|a| a.state),
+            Some(AgentState::Unknown),
+            "resolution from discarded Main origin must be forgotten"
+        );
+        assert_eq!(
+            tree.agent(&AgentId::new("from_sub")).map(|a| a.state),
+            Some(AgentState::Completed),
+            "resolution from untouched subagent origin must remain"
+        );
+    }
+
+    #[test]
+    fn subagent_transcript_model_overrides_bare_spawn_alias_and_ignores_synthetic() {
+        use crate::agent::AgentMeta;
+
+        let mut e = SessionState::default();
+        e.apply(&Origin::Main, &start("s1"));
+        e.apply(
+            &Origin::Main,
+            &Event::SubagentStart {
+                timestamp: t(1),
+                tool_use: ToolUseId::new("toolu_exec"),
+                kind: Some("executor".into()),
+                description: Some("PR1".into()),
+                model: Some("opus".into()),
+                message: None,
+                tokens: None,
+            },
+        );
+        // Subagent emits a ToolUseStart with its real resolved API model, plus a synthetic line.
+        e.apply(
+            &Origin::Subagent(AgentId::new("exec1")),
+            &Event::ToolUseStart {
+                timestamp: t(2),
+                tool_use: ToolUseId::new("toolu_read"),
+                name: "Read".into(),
+                argument: None,
+                model: Some("claude-opus-5-5".into()),
+                message: None,
+                tokens: None,
+            },
+        );
+        e.apply(
+            &Origin::Subagent(AgentId::new("exec1")),
+            &Event::AssistantTurn {
+                timestamp: t(3),
+                model: Some("<synthetic>".into()),
+                effort: None,
+                advisor: None,
+                message: None,
+                tokens: None,
+            },
+        );
+
+        let nodes = vec![
+            // Meta has bare alias `"opus"` -> subagent transcript model `"claude-opus-5-5"` wins!
+            AgentNode {
+                id: AgentId::new("exec1"),
+                meta: Some(AgentMeta {
+                    kind: Some("executor".into()),
+                    description: Some("PR1".into()),
+                    tool_use_id: Some(ToolUseId::new("toolu_exec")),
+                    depth: None,
+                    parent: None,
+                    model: Some("opus".into()),
+                    finished: None,
+                    stopped_by_user: None,
+                }),
+                meta_mtime: Some(t(2)),
+                transcript_mtime: Some(t(3)),
+            },
+            // Concrete meta model (e.g. Antigravity SwarmModelSwitch) is preserved!
+            AgentNode {
+                id: AgentId::new("switched"),
+                meta: Some(AgentMeta {
+                    kind: Some("swarm".into()),
+                    description: Some("worker".into()),
+                    tool_use_id: None,
+                    depth: None,
+                    parent: None,
+                    model: Some("gemini-4-hydrogen-high".into()),
+                    finished: None,
+                    stopped_by_user: None,
+                }),
+                meta_mtime: Some(t(2)),
+                transcript_mtime: Some(t(3)),
+            },
+        ];
+        e.apply(
+            &Origin::Subagent(AgentId::new("switched")),
+            &Event::AssistantTurn {
+                timestamp: t(1),
+                model: Some("gemini-4-neon-high".into()),
+                effort: None,
+                advisor: None,
+                message: None,
+                tokens: None,
+            },
+        );
+
+        let tree = e.tree(&nodes, t(10), TimeDelta::seconds(300));
+        assert_eq!(
+            tree.agent(&AgentId::new("exec1"))
+                .and_then(|a| a.model.as_deref()),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            tree.agent(&AgentId::new("switched"))
+                .and_then(|a| a.model.as_deref()),
+            Some("gemini-4-hydrogen-high")
+        );
+
+        // Discarding the subagent origin clears its observed transcript model and falls back to alias.
+        e.discard_origin(&Origin::Subagent(AgentId::new("exec1")));
+        let tree_after = e.tree(&nodes, t(10), TimeDelta::seconds(300));
+        assert_eq!(
+            tree_after
+                .agent(&AgentId::new("exec1"))
+                .and_then(|a| a.model.as_deref()),
+            Some("opus")
+        );
+    }
+
+    #[test]
+    fn session_title_explicit_beats_auto_even_when_auto_arrives_later() {
+        let mut e = SessionState::new(10);
+        e.apply(
+            &Origin::Main,
+            &Event::SessionStart {
+                timestamp: t(0),
+                session: SessionId::new("s1"),
+                directory: None,
+                git_branch: None,
+                version: None,
+                platform: Some(SessionPlatform::ClaudeCode),
+            },
+        );
+        assert_eq!(e.session_title(), None);
+
+        // Automatic titles follow last-wins while no explicit title exists.
+        e.apply(
+            &Origin::Main,
+            &Event::SessionTitle {
+                session: SessionId::new("s1"),
+                title: "Auto 1".into(),
+                explicit: false,
+            },
+        );
+        assert_eq!(e.session_title(), Some("Auto 1"));
+        e.apply(
+            &Origin::Main,
+            &Event::SessionTitle {
+                session: SessionId::new("s1"),
+                title: "Auto 2".into(),
+                explicit: false,
+            },
+        );
+        assert_eq!(e.session_title(), Some("Auto 2"));
+
+        // Explicit `/rename` overrides automatic title.
+        e.apply(
+            &Origin::Main,
+            &Event::SessionTitle {
+                session: SessionId::new("s1"),
+                title: "Explicit 1".into(),
+                explicit: true,
+            },
+        );
+        assert_eq!(e.session_title(), Some("Explicit 1"));
+
+        // Subsequent automatic title (re-emitted on later turns in Claude Code) MUST NOT override explicit title.
+        e.apply(
+            &Origin::Main,
+            &Event::SessionTitle {
+                session: SessionId::new("s1"),
+                title: "Auto 3".into(),
+                explicit: false,
+            },
+        );
+        assert_eq!(e.session_title(), Some("Explicit 1"));
+
+        // Subsequent explicit title updates via last-wins.
+        e.apply(
+            &Origin::Main,
+            &Event::SessionTitle {
+                session: SessionId::new("s1"),
+                title: "Explicit 2".into(),
+                explicit: true,
+            },
+        );
+        assert_eq!(e.session_title(), Some("Explicit 2"));
+
+        // Wrong session id and subagent origin are ignored.
+        e.apply(
+            &Origin::Main,
+            &Event::SessionTitle {
+                session: SessionId::new("other"),
+                title: "Foreign".into(),
+                explicit: true,
+            },
+        );
+        e.apply(
+            &Origin::Subagent(AgentId::new("sub")),
+            &Event::SessionTitle {
+                session: SessionId::new("s1"),
+                title: "From Subagent".into(),
+                explicit: true,
+            },
+        );
+        assert_eq!(e.session_title(), Some("Explicit 2"));
+
+        // Discarding main resets both custom and auto titles.
+        e.discard_origin(&Origin::Main);
+        assert_eq!(e.session_title(), None);
     }
 }

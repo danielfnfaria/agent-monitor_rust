@@ -3,10 +3,11 @@
 
 mod common;
 
-use app::observer::{DEFAULT_LOG_CAP, Observer, STALENESS_INTERVAL, now};
+use app::observer::{now, Observer, DEFAULT_LOG_CAP, STALENESS_INTERVAL};
 use app::summary::summarize;
-use app::tui::frame::{Frame, Region, width_by_grapheme};
-use app::tui::layout::{LogAnchor, Snapshot, View, group_thousands, layout};
+use app::tui::frame::{width_by_grapheme, Frame, Region};
+use app::tui::layout::{group_thousands, layout, LogAnchor, Snapshot, View};
+use app::tui::swarm_art::CLAUDE_LEAD_PALETTE;
 use app::tui::theme::{Family, Role, Theme};
 use chrono::{DateTime, TimeZone, Utc};
 use common::synthetic::{self, Spec, Status};
@@ -193,10 +194,19 @@ fn new_event_is_the_last_log_line_with_time_actor_and_summary_within_one_second(
     assert!(turn.starts_with("12:34:00  session  "), "{turn}");
     assert!(last.contains("draggable divider"), "{last}");
     assert!(last.starts_with("12:34:56  session  "), "{last}");
-    // The main one's actor takes the color of the session model's family.
+    // For Claude Code sessions, the `session` actor in the log matches the session card color.
     // +1: the dotted ruler takes the first line of the log block.
     let y = q.block(Region::Log).expect("log").area.y + log.len() as u16 - 1;
     assert!(q.highlights.iter().any(|d| d.y == y
+        && d.role == Role::Family(Family::Opus)
+        && d.color == CLAUDE_LEAD_PALETTE.accent));
+    // Without a known platform, the `session` actor falls back to the model family's theme color.
+    i.session.platform = None;
+    let q_generic = layout(&i, 120, 40);
+    let log_generic = lines(&q_generic, Region::Log);
+    let y_generic =
+        q_generic.block(Region::Log).expect("log").area.y + log_generic.len() as u16 - 1;
+    assert!(q_generic.highlights.iter().any(|d| d.y == y_generic
         && d.role == Role::Family(Family::Opus)
         && d.color == Color::Rgb(1, 0, 0)));
 }

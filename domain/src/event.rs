@@ -1,7 +1,7 @@
 //! Vocabulary of eight events (D9). No `serde_json` type here:
 //! the translation of the raw line lives in `app/`.
 
-use crate::ids::{MessageId, SessionId, ToolUseId};
+use crate::ids::{AgentId, MessageId, SessionId, ToolUseId};
 use chrono::{DateTime, Utc};
 
 /// Token count of an assistant turn.
@@ -99,6 +99,7 @@ impl SessionColor {
 pub enum SessionPlatform {
     ClaudeCode,
     Antigravity,
+    OpenCode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +135,8 @@ pub enum Event {
         /// One-line preview of the tool's main argument (command, path,
         /// pattern...), already summarized; `None` when there is none.
         argument: Option<String>,
+        /// Resolved model reported on the assistant line carrying this tool use.
+        model: Option<String>,
         /// The line with `tool_use` also carries the message's `usage`; without
         /// this, messages with only tool use would be left out of the total.
         message: Option<MessageId>,
@@ -155,7 +158,9 @@ pub enum Event {
     },
     SubagentEnd {
         timestamp: DateTime<Utc>,
-        tool_use: ToolUseId,
+        tool_use: Option<ToolUseId>,
+        agent: Option<AgentId>,
+        interrupted: bool,
     },
     TurnEnd {
         timestamp: DateTime<Utc>,
@@ -164,6 +169,14 @@ pub enum Event {
     SessionColor {
         session: SessionId,
         color: SessionColor,
+    },
+    /// Session or swarm title:
+    /// - `explicit: true` for explicit `/rename` titles (`custom-title` / `agent-name` in Claude Code)
+    /// - `explicit: false` for automatic titles (`ai-title` in Claude Code, `swarm { action: "title" }` in Antigravity)
+    SessionTitle {
+        session: SessionId,
+        title: String,
+        explicit: bool,
     },
 }
 

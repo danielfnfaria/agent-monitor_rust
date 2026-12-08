@@ -28,7 +28,7 @@ pub fn draw_into_buffer_with_gfx(
     let base = Style::default().fg(q.text).bg(q.background);
     buf.set_style(area, base);
     if let Some(m) = q.outline {
-        draw_outline(buf, area, m, base);
+        draw_outline(buf, area, m, &q.outline_text, base);
     }
     for block in &q.blocks {
         for (k, line) in block.lines.iter().enumerate() {
@@ -57,8 +57,21 @@ pub fn draw_into_buffer_with_gfx(
         }
         buf.set_style(rectangle, style);
     }
+    if let Some(logo) = &q.corner_logo {
+        for (k, line) in logo.lines.iter().enumerate() {
+            let y = area.y.saturating_add(logo.y).saturating_add(k as u16);
+            if y >= area.bottom() {
+                break;
+            }
+            let x = area.x.saturating_add(logo.x);
+            let usable = area.right().saturating_sub(x) as usize;
+            let cut = cut_to_cells(line, usable);
+            buf.set_stringn(x, y, cut, usable, base);
+        }
+    }
     if suppress_pixel_sprites {
-        for sp in &q.graph.sprite_placements {
+        let extra = q.corner_logo.as_ref().map(|l| &l.sprite_placement);
+        for sp in q.graph.sprite_placements.iter().chain(extra) {
             for r in 0..sp.rows {
                 let y = area.y.saturating_add(sp.row).saturating_add(r);
                 if y >= area.bottom() {
@@ -76,8 +89,14 @@ pub fn draw_into_buffer_with_gfx(
             }
         }
     } else {
-        // Half-block pixel-art cells (Antigravity Swarm bee sprites): explicit fg and optional bg.
-        for p in &q.graph.pixel_cells {
+        // Half-block pixel-art cells (Antigravity Swarm bee sprites & corner provider logo):
+        // explicit fg and optional bg.
+        let extra = q
+            .corner_logo
+            .as_ref()
+            .into_iter()
+            .flat_map(|l| l.pixel_cells.iter());
+        for p in q.graph.pixel_cells.iter().chain(extra) {
             let x = area.x.saturating_add(p.x);
             let y = area.y.saturating_add(p.y);
             if x < area.right() && y < area.bottom() {
@@ -86,6 +105,23 @@ pub fn draw_into_buffer_with_gfx(
                 if let Some(bg) = p.bg {
                     c.set_bg(bg);
                 }
+            }
+        }
+    }
+    if let Some(logo) = &q.corner_logo {
+        if let Some(z) = logo.idle_z {
+            let zx = area
+                .x
+                .saturating_add(logo.x)
+                .saturating_add(super::swarm_art::SPRITE_WIDTH as u16)
+                .saturating_add(1);
+            let zy = area.y.saturating_add(logo.y);
+            if zx < area.right() && zy < area.bottom() {
+                let usable = area.right().saturating_sub(zx) as usize;
+                let z_style = Style::default()
+                    .fg(super::swarm_art::SLEEP_MUTED)
+                    .bg(q.background);
+                buf.set_stringn(zx, zy, cut_to_cells(z, usable), usable, z_style);
             }
         }
     }
@@ -139,15 +175,36 @@ pub fn draw_with_gfx(frame: &mut TerminalFrame, q: &Frame, suppress_pixel_sprite
 }
 
 /// Outer outline: rounded corners and a plain stroke, closed on all four borders.
-fn draw_outline(buf: &mut Buffer, area: Rect, m: super::frame::Rectangle, style: Style) {
+fn draw_outline(
+    buf: &mut Buffer,
+    area: Rect,
+    m: super::frame::Rectangle,
+    text: &super::frame::OutlineText,
+    style: Style,
+) {
     if m.width < 2 || m.height < 2 {
         return;
     }
     let (x0, y0) = (area.x + m.x, area.y + m.y);
     let (x1, y1) = (x0 + m.width - 1, y0 + m.height - 1);
-    let middle = "─".repeat(m.width as usize - 2);
-    buf.set_string(x0, y0, format!("╭{middle}╮"), style);
-    buf.set_string(x0, y1, format!("╰{middle}╯"), style);
+    let usable = m.width as usize;
+    let middle = "─".repeat(usable - 2);
+    match &text.top {
+        Some(line) => {
+            buf.set_stringn(x0, y0, cut_to_cells(line, usable), usable, style);
+        }
+        None => {
+            buf.set_string(x0, y0, format!("╭{middle}╮"), style);
+        }
+    }
+    match &text.bottom {
+        Some(line) => {
+            buf.set_stringn(x0, y1, cut_to_cells(line, usable), usable, style);
+        }
+        None => {
+            buf.set_string(x0, y1, format!("╰{middle}╯"), style);
+        }
+    }
     for y in y0 + 1..y1 {
         buf.set_string(x0, y, "│", style);
         buf.set_string(x1, y, "│", style);

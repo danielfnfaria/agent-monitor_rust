@@ -45,6 +45,7 @@ fn name(event: &Event) -> &'static str {
         Event::SubagentEnd { .. } => "agent_end",
         Event::TurnEnd { .. } => "turn_end",
         Event::SessionColor { .. } => "session_color",
+        Event::SessionTitle { .. } => "session_title",
     }
 }
 
@@ -55,13 +56,27 @@ fn translation_basic() {
     assert_eq!(
         sequence,
         [
-            "session", "prompt", "turn", "use", "result", "turn", "use", "result", "turn", "agent",
-            "use", "result", "result", "turn_end"
+            "session",
+            "prompt",
+            "session_title",
+            "turn",
+            "use",
+            "result",
+            "turn",
+            "use",
+            "result",
+            "turn",
+            "agent",
+            "use",
+            "result",
+            "result",
+            "turn_end"
         ]
     );
     // The `isMeta: true` reminder did not become a prompt; it ended up among the unrecognized ones.
+    // `ai-title` on line 14 is recognized as `session_title` (19 unrecognized lines remain).
     assert_eq!(events.iter().filter(|e| name(e) == "prompt").count(), 1);
-    assert_eq!(translator.unrecognized, 20);
+    assert_eq!(translator.unrecognized, 19);
     assert_eq!(translator.malformed, 0);
 
     assert_eq!(
@@ -116,27 +131,27 @@ fn translation_basic() {
 #[test]
 fn tolerance_invalid_json() {
     let (events, translator) = translate("session_invalid_json");
-    // A tool-use line of `session_basic` turned into garbage: 14 - 1 events.
+    // A tool-use line of `session_basic` turned into garbage: 15 - 1 events.
     assert_eq!(translator.malformed, 1);
-    assert_eq!(events.len(), 13);
-    assert_eq!(translator.unrecognized, 20);
+    assert_eq!(events.len(), 14);
+    assert_eq!(translator.unrecognized, 19);
 }
 
 #[test]
 fn tolerance_truncated_tail() {
     let (events, translator) = translate("session_truncated_tail");
-    // The last line (end of turn) was cut: 14 - 1 events.
+    // The last line (end of turn) was cut: 15 - 1 events.
     assert_eq!(translator.malformed, 1);
-    assert_eq!(events.len(), 13);
-    assert_eq!(translator.unrecognized, 20);
+    assert_eq!(events.len(), 14);
+    assert_eq!(translator.unrecognized, 19);
 }
 
 #[test]
 fn tolerance_unknown_type() {
     let (events, translator) = translate("session_unknown_type");
     assert_eq!(translator.malformed, 0);
-    assert_eq!(events.len(), 14);
-    assert_eq!(translator.unrecognized, 21);
+    assert_eq!(events.len(), 15);
+    assert_eq!(translator.unrecognized, 20);
 }
 
 #[test]

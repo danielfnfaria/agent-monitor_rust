@@ -68,7 +68,8 @@ fn fold_session_basic_each_field() {
     assert_eq!(state.model(), Some("claude-opus-5"));
     assert_eq!(state.effort(), Some("high"));
     assert_eq!(state.advisor(), Some("claude-opus-5-5"));
-    assert_eq!(state.unrecognized(), 20);
+    // `ai-title` on line 14 of `session_basic` is now recognized (20 -> 19).
+    assert_eq!(state.unrecognized(), 19);
     assert!(
         !state.turn().open(),
         "the session ended with an end of turn"

@@ -96,6 +96,7 @@ fn params(rate: u32) -> Parameters {
         frame_rate: rate,
         theme: Theme::default(),
         config_warnings: Vec::new(),
+        initial_view: app::tui::layout::View::default(),
     }
 }
 
@@ -276,7 +277,7 @@ fn typing_free_text_creates_no_input_field_and_does_not_redraw() {
     let mut script: Vec<(u64, Step)> = "hello world, run this\n"
         .chars()
         .enumerate()
-        .filter(|(_, c)| !matches!(c, 'q' | 'p' | '?'))
+        .filter(|(_, c)| !matches!(c, 'q' | 'p' | 'b' | 'l' | 'a' | 's' | 'd' | '?' | '/'))
         .map(|(k, c)| (100 + k as u64, key(c)))
         .collect();
     script.push((

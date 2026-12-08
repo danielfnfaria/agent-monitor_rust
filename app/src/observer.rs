@@ -12,6 +12,7 @@
 use crate::discovery::{ChosenSession, antigravity_parts_from_transcript};
 use crate::nodes::{Discoverer, session_dir};
 use crate::nodes_antigravity::AntigravityTracker;
+use crate::opencode::OpenCodeTracker;
 use crate::polling::Poller;
 use crate::reader::{IncrementalReader, Round};
 use crate::translation::antigravity::AntigravityContext;
@@ -21,8 +22,8 @@ use domain::{AgentId, AgentNode, Counts, Origin, SessionId, SessionState, Tree};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 thread_local! {
     // Per thread: the cost test (5.5) asserts on the counter itself.
@@ -48,6 +49,180 @@ pub fn now() -> DateTime<Utc> {
     DateTime::from(std::time::SystemTime::now())
 }
 
+/// Read-only watcher for Antigravity's `annotations/<conversation-id>.pbtxt`,
+/// which stores the `/rename` title (`title: "..."`). Checks `(mtime, len)` before
+/// reading so idle polling pays zero file reads and never writes anything to disk.
+#[derive(Debug)]
+struct AnnotationWatcher {
+    path: PathBuf,
+    last_stamp: Option<(Option<SystemTime>, u64)>,
+    title: Option<String>,
+}
+
+impl AnnotationWatcher {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            last_stamp: None,
+            title: None,
+        }
+    }
+
+    /// Returns `true` when the resolved `/rename` title changed.
+    fn poll(&mut self) -> bool {
+        let Ok(meta) = fs::metadata(&self.path) else {
+            let changed = self.title.is_some();
+            self.last_stamp = None;
+            self.title = None;
+            return changed;
+        };
+        let stamp = (meta.modified().ok(), meta.len());
+        if self.last_stamp == Some(stamp) {
+            return false;
+        }
+        self.last_stamp = Some(stamp);
+        let new_title = fs::read_to_string(&self.path)
+            .ok()
+            .as_deref()
+            .and_then(parse_pbtxt_title);
+        if new_title != self.title {
+            self.title = new_title;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Parses the top-level `title: "..."` (or `title:"..."`) field from an Antigravity
+/// prototext annotation file (`annotations/<conversation-id>.pbtxt`).
+///
+/// Handles prototext escapes (`\"`, `\\`, `\n`, `\r`, `\t`, 3-digit octal UTF-8 byte
+/// sequences like `\303\243`, and `\xHH`), sanitizes control characters to a single
+/// trimmed line, and returns `None` if absent, malformed, or empty.
+pub fn parse_pbtxt_title(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("title") else {
+            continue;
+        };
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start_matches([' ', '\t']);
+        if !rest.starts_with('"') {
+            continue;
+        }
+        if let Some(decoded) = decode_pbtxt_string_value(rest) {
+            let cleaned: String = decoded
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let final_title = cleaned.trim();
+            if !final_title.is_empty() {
+                return Some(final_title.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Decodes one or more adjacent double-quoted prototext string literals starting at `s`.
+fn decode_pbtxt_string_value(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut out: Vec<u8> = Vec::new();
+    let mut saw_string = false;
+
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            break;
+        }
+        saw_string = true;
+        i += 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 1;
+                    match bytes[i] {
+                        b'"' => {
+                            out.push(b'"');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            out.push(b'\\');
+                            i += 1;
+                        }
+                        b'n' | b'r' | b't' => {
+                            out.push(b' ');
+                            i += 1;
+                        }
+                        b'0'..=b'7' => {
+                            // Up to 3 octal digits representing one UTF-8 byte in prototext.
+                            let mut val = u16::from(bytes[i] - b'0');
+                            i += 1;
+                            for _ in 0..2 {
+                                if i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
+                                    val = val * 8 + u16::from(bytes[i] - b'0');
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if val <= 0xFF {
+                                out.push(val as u8);
+                            }
+                        }
+                        b'x' | b'X' if i + 2 < bytes.len() => {
+                            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                                .ok()
+                                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                            {
+                                out.push(v);
+                                i += 3;
+                            } else {
+                                out.push(bytes[i]);
+                                i += 1;
+                            }
+                        }
+                        other => {
+                            out.push(other);
+                            i += 1;
+                        }
+                    }
+                }
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        if !closed {
+            return None;
+        }
+    }
+
+    saw_string.then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+fn antigravity_annotation_path(transcript: &Path) -> Option<PathBuf> {
+    let (root, conv_id) = antigravity_parts_from_transcript(transcript)?;
+    Some(
+        root.join("annotations")
+            .join(format!("{}.pbtxt", conv_id.as_str())),
+    )
+}
+
 #[derive(Debug)]
 enum NodeSource {
     Claude {
@@ -56,7 +231,9 @@ enum NodeSource {
     },
     Antigravity {
         tracker: AntigravityTracker,
+        annotation: Option<AnnotationWatcher>,
     },
+    OpenCode(OpenCodeTracker),
 }
 
 #[derive(Debug)]
@@ -101,10 +278,13 @@ impl Observer {
             SourceKind::Claude => Self::new(&chosen.path, staleness, log_cap),
             SourceKind::Antigravity => {
                 let root = antigravity_parts_from_transcript(&chosen.path).map(|(r, _)| r);
+                let annotation =
+                    antigravity_annotation_path(&chosen.path).map(AnnotationWatcher::new);
                 Self {
                     transcript: chosen.path.clone(),
                     node_source: NodeSource::Antigravity {
                         tracker: AntigravityTracker::new(root),
+                        annotation,
                     },
                     staleness,
                     state: SessionState::new(log_cap),
@@ -116,6 +296,21 @@ impl Observer {
                     malformed: BTreeMap::new(),
                 }
             }
+            SourceKind::OpenCode => Self {
+                transcript: chosen.path.clone(),
+                node_source: NodeSource::OpenCode(OpenCodeTracker::new(
+                    chosen.path.clone(),
+                    chosen.session.as_str().to_owned(),
+                )),
+                staleness,
+                state: SessionState::new(log_cap),
+                readers: BTreeMap::new(),
+                nodes: Vec::new(),
+                main_mtime: None,
+                failures: Vec::new(),
+                revision: 0,
+                malformed: BTreeMap::new(),
+            },
         }
     }
 
@@ -135,13 +330,26 @@ impl Observer {
         Ok((poller, observer))
     }
 
-    /// Starts observing a resolved session (Claude Code or Antigravity CLI).
+    /// Starts observing a resolved session (Claude Code, Antigravity CLI, or OpenCode).
     pub fn start_for_session(
         chosen: &ChosenSession,
         polling: Duration,
         staleness: TimeDelta,
         log_cap: usize,
     ) -> io::Result<(Poller, Observer)> {
+        if chosen.source == SourceKind::OpenCode {
+            let (poller, empty) = Poller::start_external(&chosen.path, polling);
+            let mut observer = Observer::new_for_session(chosen, staleness, log_cap);
+            // Perform initial load synchronously so unreadable/missing DB errors surface immediately.
+            if let NodeSource::OpenCode(tracker) = &mut observer.node_source {
+                tracker.poll(&mut observer.state)?;
+                observer.main_mtime = tracker.main_mtime;
+                observer.nodes = tracker.nodes.clone();
+                observer.revision += 1;
+            }
+            let _ = empty;
+            return Ok((poller, observer));
+        }
         let translator = match chosen.source {
             SourceKind::Claude => FormatTranslator::claude(),
             SourceKind::Antigravity => FormatTranslator::antigravity(AntigravityContext {
@@ -149,6 +357,7 @@ impl Observer {
                 directory: chosen.directory.clone(),
                 is_subagent: false,
             }),
+            SourceKind::OpenCode => unreachable!(),
         };
         let (poller, history) = Poller::start_with_translator(&chosen.path, polling, translator)?;
         let mut observer = Observer::new_for_session(chosen, staleness, log_cap);
@@ -158,6 +367,24 @@ impl Observer {
 
     pub fn state(&self) -> &SessionState {
         &self.state
+    }
+
+    /// Effective session title: on Antigravity, the `/rename` annotation file
+    /// (`annotations/<conversation-id>.pbtxt`) always takes precedence over
+    /// `swarm { action: "title" }` from the transcript. On Claude Code, reads
+    /// [`SessionState::session_title`] where explicit `/rename` (`custom-title` /
+    /// `agent-name`) always takes precedence over automatic `ai-title`.
+    pub fn session_title(&self) -> Option<&str> {
+        if let NodeSource::Antigravity {
+            annotation: Some(watcher),
+            ..
+        } = &self.node_source
+        {
+            if let Some(title) = watcher.title.as_deref() {
+                return Some(title);
+            }
+        }
+        self.state.session_title()
     }
 
     pub fn nodes(&self) -> &[AgentNode] {
@@ -248,6 +475,23 @@ impl Observer {
     /// The polling itself; returns whether the round brought something that the
     /// before-and-after comparisons do not see (events that only change session fields, nodes).
     fn poll(&mut self, main: io::Result<Round>) -> bool {
+        if let NodeSource::OpenCode(tracker) = &mut self.node_source {
+            return match tracker.poll(&mut self.state) {
+                Ok(changed) => {
+                    let mtime_changed = tracker.main_mtime != self.main_mtime;
+                    let nodes_changed = tracker.nodes != self.nodes;
+                    self.main_mtime = tracker.main_mtime;
+                    if nodes_changed {
+                        self.nodes = tracker.nodes.clone();
+                    }
+                    changed || mtime_changed || nodes_changed
+                }
+                Err(e) => {
+                    self.failures.push(loss_reason(&self.transcript, &e));
+                    false
+                }
+            };
+        }
         let mut changed = false;
         match main {
             Ok(round) => changed |= self.apply(&Origin::Main, round),
@@ -259,6 +503,7 @@ impl Observer {
             .ok();
 
         match &mut self.node_source {
+            NodeSource::OpenCode(_) => unreachable!(),
             NodeSource::Claude {
                 session_dir,
                 discoverer,
@@ -302,7 +547,10 @@ impl Observer {
                 changed |= nodes != self.nodes;
                 self.nodes = nodes;
             }
-            NodeSource::Antigravity { .. } => {
+            NodeSource::Antigravity { annotation, .. } => {
+                if let Some(watcher) = annotation {
+                    changed |= watcher.poll();
+                }
                 changed |= self.poll_antigravity_subagents();
             }
         }
@@ -316,8 +564,8 @@ impl Observer {
         // discovered and read within the same round.
         for _ in 0..32 {
             let discovered = match &self.node_source {
-                NodeSource::Antigravity { tracker } => tracker.discovered(),
-                NodeSource::Claude { .. } => return changed,
+                NodeSource::Antigravity { tracker, .. } => tracker.discovered(),
+                NodeSource::Claude { .. } | NodeSource::OpenCode(_) => return changed,
             };
             let to_read: Vec<_> = discovered
                 .into_iter()
@@ -349,8 +597,8 @@ impl Observer {
             }
         }
         let discovered = match &self.node_source {
-            NodeSource::Antigravity { tracker } => tracker.discovered(),
-            NodeSource::Claude { .. } => Vec::new(),
+            NodeSource::Antigravity { tracker, .. } => tracker.discovered(),
+            NodeSource::Claude { .. } | NodeSource::OpenCode(_) => Vec::new(),
         };
         let vanished: Vec<AgentId> = self
             .readers
@@ -375,14 +623,14 @@ impl Observer {
         let brought = round.restarted || !round.events.is_empty() || !round.signals.is_empty();
         if round.restarted {
             self.state.discard_origin(origin);
-            if let NodeSource::Antigravity { tracker } = &mut self.node_source {
+            if let NodeSource::Antigravity { tracker, .. } = &mut self.node_source {
                 tracker.discard_origin(origin);
             }
         }
         for event in &round.events {
             self.state.apply(origin, event);
         }
-        if let NodeSource::Antigravity { tracker } = &mut self.node_source {
+        if let NodeSource::Antigravity { tracker, .. } = &mut self.node_source {
             if !round.signals.is_empty() {
                 tracker.apply_signals(origin, &round.signals);
             }

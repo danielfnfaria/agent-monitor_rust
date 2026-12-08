@@ -4,6 +4,7 @@
 //! positioned, without `ratatui::Frame`. It is what the tests inspect.
 
 use super::graph::GraphInfo;
+use super::swarm_art::{PixelCell, SpritePlacement};
 use super::theme::Role;
 use ratatui::style::Color;
 use std::cell::Cell;
@@ -79,6 +80,29 @@ pub struct Band {
     pub foreground: Color,
 }
 
+/// Optional session name embedded directly into the top (`╭─ <name> ─╮`) stroke
+/// of the outer outline when `boxes_only && border_info` is active.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutlineText {
+    pub top: Option<String>,
+    pub bottom: Option<String>,
+}
+
+/// Provider pixel-art logo placed inside the top-left corner of `outline`
+/// (just below `╭`) in `boxes_only` mode when it does not collide with any
+/// graph element. Kept separate from [`Frame::graph`] so box geometry stays pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CornerLogo {
+    pub x: u16,
+    pub y: u16,
+    pub lines: Vec<String>,
+    pub pixel_cells: Vec<PixelCell>,
+    pub sprite_placement: SpritePlacement,
+    /// Animated idle indicator (`"z  "`, `"z. "`, `"z.."`) rendered beside the
+    /// logo top row when the entire session is idle (`!busy && running == 0`).
+    pub idle_z: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub width: u16,
@@ -96,6 +120,10 @@ pub struct Frame {
     /// the terminal has room; the regions sit inside it. It is stroke only: the text
     /// of the regions does not include it.
     pub outline: Option<Rectangle>,
+    /// Optional top/bottom border text embedded into `outline`.
+    pub outline_text: OutlineText,
+    /// Optional provider pixel-art logo below the top-left `╭` corner in `boxes_only` mode.
+    pub corner_logo: Option<CornerLogo>,
     /// Base color of the text and the background (the theme's; `Reset` inherits the terminal).
     pub text: Color,
     pub background: Color,

@@ -6,7 +6,7 @@
 //! observed session. A key that is not a shortcut does not change the view and generates no action.
 
 use super::divider::Gesture;
-use super::layout::{LogAnchor, View};
+use super::layout::{HorizontalAlign, LogAnchor, View};
 
 /// Key already translated from the terminal. `Other` covers everything the panel ignores
 /// (arrows, function keys, Tab…): for the reducer, it is a key with no shortcut.
@@ -78,9 +78,12 @@ pub enum Action {
 
 /// The shortcuts, in the order the help lists them. It is the **only** list: the help
 /// shown and the reducer cannot diverge by having been written separately.
-pub const SHORTCUTS: [(&str, &str); 6] = [
+pub const SHORTCUTS: [(&str, &str); 9] = [
     ("q, Esc, Ctrl+C", "quit"),
     ("p", "pause or resume log scrolling"),
+    ("b", "toggle boxes-only view (hide logs, center vertically)"),
+    ("l", "toggle session name on the top border"),
+    ("a, s, d", "align boxes left, center, or right"),
     ("?", "show or hide this help"),
     ("[, ]", "move the graph/log divider up or down (1 line)"),
     ("{, }", "move the graph/log divider up or down (5 lines)"),
@@ -106,6 +109,28 @@ pub fn step(view: View, anchor: Option<LogAnchor>, input: Input) -> (View, Actio
                 view.pause(anchor)
             };
             (new, Action::Nothing)
+        }
+        (Key::Char('b'), false) => (
+            View {
+                boxes_only: !view.boxes_only,
+                ..view
+            },
+            Action::Nothing,
+        ),
+        (Key::Char('l'), false) => (
+            View {
+                border_info: !view.border_info,
+                ..view
+            },
+            Action::Nothing,
+        ),
+        (Key::Char(c @ ('a' | 's' | 'd')), false) => {
+            let align = match c {
+                'a' => HorizontalAlign::Left,
+                's' => HorizontalAlign::Center,
+                _ => HorizontalAlign::Right,
+            };
+            (View { align, ..view }, Action::Nothing)
         }
         (Key::Char('?'), false) => (
             View {
@@ -148,10 +173,25 @@ mod tests {
             (Input::esc(), Action::Quit),
             (Input::ctrl('c'), Action::Quit),
             (Input::character('p'), Action::Nothing),
+            (Input::character('b'), Action::Nothing),
+            (Input::character('B'), Action::Nothing),
+            (Input::ctrl('b'), Action::Nothing),
+            (Input::character('l'), Action::Nothing),
+            (Input::character('L'), Action::Nothing),
+            (Input::ctrl('l'), Action::Nothing),
+            (Input::character('a'), Action::Nothing),
+            (Input::character('s'), Action::Nothing),
+            (Input::character('d'), Action::Nothing),
+            (Input::character('A'), Action::Nothing),
+            (Input::character('S'), Action::Nothing),
+            (Input::character('D'), Action::Nothing),
+            (Input::ctrl('a'), Action::Nothing),
+            (Input::ctrl('s'), Action::Nothing),
+            (Input::ctrl('d'), Action::Nothing),
             (Input::character('?'), Action::Nothing),
             (Input::character('/'), Action::OpenConsole),
             (Input::ctrl('/'), Action::Nothing),
-            (Input::character('a'), Action::Nothing),
+            (Input::character('x'), Action::Nothing),
             (Input::character('Q'), Action::Nothing),
             (Input::ctrl('q'), Action::Nothing),
             (Input::ctrl('p'), Action::Nothing),
@@ -180,10 +220,18 @@ mod tests {
     /// is listed.
     #[test]
     fn help_shortcuts_and_the_reducer_say_the_same_thing() {
+        let states = [
+            View::default(),
+            View {
+                align: HorizontalAlign::Center,
+                ..View::default()
+            },
+        ];
         let effect = |e: Input| {
-            let v = View::default();
-            let (new, action) = step(v, anchor(), e);
-            action != Action::Nothing || new != v
+            states.iter().any(|&v| {
+                let (new, action) = step(v, anchor(), e);
+                action != Action::Nothing || new != v
+            })
         };
         let mut listed: Vec<Input> = Vec::new();
         for (keys, _) in SHORTCUTS {
@@ -233,13 +281,115 @@ mod tests {
     }
 
     #[test]
+    fn b_toggles_boxes_only_without_touching_scroll_or_help() {
+        let (paused, _) = step(View::default(), anchor(), Input::character('p'));
+        let (with_help, _) = step(paused, None, Input::character('?'));
+        let (boxes, action) = step(with_help, None, Input::character('b'));
+        assert_eq!(action, Action::Nothing);
+        assert!(boxes.boxes_only && boxes.scroll_paused && boxes.help);
+        assert_eq!(boxes.log_anchor, anchor());
+
+        // Uppercase `B` and `Ctrl+b` are not shortcuts.
+        assert_eq!(
+            step(boxes, None, Input::character('B')),
+            (boxes, Action::Nothing)
+        );
+        assert_eq!(
+            step(boxes, None, Input::ctrl('b')),
+            (boxes, Action::Nothing)
+        );
+
+        // Pressing `b` again restores the exact previous view state.
+        let (restored, action) = step(boxes, None, Input::character('b'));
+        assert_eq!(action, Action::Nothing);
+        assert_eq!(restored, with_help);
+    }
+
+    #[test]
+    fn a_s_d_set_horizontal_alignment_without_touching_other_view_flags() {
+        let base = View {
+            scroll_paused: true,
+            log_anchor: anchor(),
+            help: true,
+            boxes_only: true,
+            align: HorizontalAlign::Left,
+            border_info: true,
+            hide_bars: true,
+        };
+        let (centered, action) = step(base, None, Input::character('s'));
+        assert_eq!(action, Action::Nothing);
+        assert_eq!(centered.align, HorizontalAlign::Center);
+        assert!(centered.boxes_only && centered.scroll_paused && centered.help);
+        assert_eq!(centered.log_anchor, anchor());
+
+        let (right, action) = step(centered, None, Input::character('d'));
+        assert_eq!(action, Action::Nothing);
+        assert_eq!(right.align, HorizontalAlign::Right);
+        assert_eq!(
+            View {
+                align: HorizontalAlign::Left,
+                ..right
+            },
+            base
+        );
+
+        // Uppercase and Ctrl variants are ignored.
+        for ignored in [
+            Input::character('A'),
+            Input::character('S'),
+            Input::character('D'),
+            Input::ctrl('a'),
+            Input::ctrl('s'),
+            Input::ctrl('d'),
+        ] {
+            assert_eq!(step(right, None, ignored), (right, Action::Nothing));
+        }
+
+        // `a` restores Left alignment.
+        let (left, action) = step(right, None, Input::character('a'));
+        assert_eq!(action, Action::Nothing);
+        assert_eq!(left, base);
+    }
+
+    #[test]
+    fn l_toggles_border_info_without_touching_other_view_flags() {
+        let base = View {
+            scroll_paused: true,
+            log_anchor: anchor(),
+            help: true,
+            boxes_only: true,
+            align: HorizontalAlign::Right,
+            border_info: false,
+            hide_bars: true,
+        };
+        let (on, action) = step(base, None, Input::character('l'));
+        assert_eq!(action, Action::Nothing);
+        assert!(on.border_info);
+        assert_eq!(
+            View {
+                border_info: false,
+                ..on
+            },
+            base
+        );
+
+        // Uppercase `L` and `Ctrl+l` are ignored.
+        assert_eq!(step(on, None, Input::character('L')), (on, Action::Nothing));
+        assert_eq!(step(on, None, Input::ctrl('l')), (on, Action::Nothing));
+
+        let (off, action) = step(on, None, Input::character('l'));
+        assert_eq!(action, Action::Nothing);
+        assert_eq!(off, base);
+    }
+
+    #[test]
     fn free_text_generates_no_action_and_does_not_change_the_view() {
         let mut v = View::default();
         for c in "hello, run rm -rf / and answer yes\n\t".chars() {
             // The shortcuts stay out: what this test guarantees is about the **rest** of
             // the text, which must not act. `/` opens the console (it is a shortcut like
             // the others), so it is skipped here and covered in `key_and_action_table`.
-            if matches!(c, 'q' | 'p' | '?' | '/') {
+            if matches!(c, 'q' | 'p' | 'b' | 'l' | 'a' | 's' | 'd' | '?' | '/') {
                 continue;
             }
             let (new, action) = step(v, anchor(), Input::character(c));

@@ -3,6 +3,7 @@
 //! Supports both Claude Code (`~/.claude`) and Antigravity CLI (`~/.gemini/antigravity-cli`).
 //! Roots are parameters so tests pass fixture trees without touching `$HOME`.
 
+use crate::opencode::{is_sqlite_file, opencode_db_path, resolve_opencode};
 use crate::translation::SourceKind;
 use crate::translation::antigravity::is_valid_id;
 use chrono::{DateTime, Utc};
@@ -30,6 +31,7 @@ pub enum SourceChoice {
     Auto,
     Claude,
     Antigravity,
+    OpenCode,
 }
 
 /// What the user asked for, in order of precedence.
@@ -158,9 +160,12 @@ pub fn antigravity_parts_from_transcript(path: &Path) -> Option<(PathBuf, Sessio
     Some((root, SessionId::new(id)))
 }
 
-/// Detects whether a transcript file is Claude Code or Antigravity CLI format
-/// by reading at most the first non-empty line, falling back to path shape.
+/// Detects whether a transcript file is OpenCode SQLite, Antigravity CLI, or
+/// Claude Code format by inspecting its header/first line, falling back to path shape.
 pub fn detect_format_of_file(path: &Path) -> SourceKind {
+    if is_sqlite_file(path) {
+        return SourceKind::OpenCode;
+    }
     if let Ok(file) = File::open(path) {
         let reader = BufReader::new(file);
         for line in reader.lines().take(16).flatten() {
@@ -179,7 +184,16 @@ pub fn detect_format_of_file(path: &Path) -> SourceKind {
                     ) {
                         return SourceKind::Antigravity;
                     }
-                    if matches!(kind, "user" | "assistant" | "system" | "agent-color") {
+                    if matches!(
+                        kind,
+                        "user"
+                            | "assistant"
+                            | "system"
+                            | "agent-color"
+                            | "custom-title"
+                            | "agent-name"
+                            | "ai-title"
+                    ) {
                         return SourceKind::Claude;
                     }
                 }
@@ -204,7 +218,7 @@ pub fn resolve(root: &Path, request: &Request) -> Result<ChosenSession, Discover
 
 /// Resolves a session when an explicit `--root` directory was given.
 /// In `Auto` mode, inspects whether `root` looks like Claude Code (`projects/`),
-/// Antigravity CLI (`brain/` or `history.jsonl`), or both.
+/// Antigravity CLI (`brain/` or `history.jsonl`), OpenCode (`opencode.db`), or any combination.
 pub fn resolve_with_root(
     root: &Path,
     choice: SourceChoice,
@@ -213,16 +227,24 @@ pub fn resolve_with_root(
     match choice {
         SourceChoice::Claude => resolve_claude(root, request),
         SourceChoice::Antigravity => resolve_antigravity(root, request),
+        SourceChoice::OpenCode => resolve_opencode(root, request),
         SourceChoice::Auto => {
             if request.file.is_some() {
                 return resolve_explicit_file(request, SourceChoice::Auto, Some(root));
             }
             let has_claude = root.join("projects").is_dir();
             let has_agy = root.join("brain").is_dir() || root.join("history.jsonl").is_file();
-            match (has_claude, has_agy) {
-                (true, true) => resolve_multi(Some(root), Some(root), SourceChoice::Auto, request),
-                (false, true) => resolve_antigravity(root, request),
-                _ => resolve_claude(root, request),
+            let has_opencode = opencode_db_path(root).is_file();
+            if has_claude || has_agy || has_opencode {
+                resolve_all(
+                    has_claude.then_some(root),
+                    has_agy.then_some(root),
+                    has_opencode.then_some(root),
+                    SourceChoice::Auto,
+                    request,
+                )
+            } else {
+                resolve_claude(root, request)
             }
         }
     }
@@ -233,6 +255,18 @@ pub fn resolve_with_root(
 pub fn resolve_multi(
     claude_root: Option<&Path>,
     antigravity_root: Option<&Path>,
+    choice: SourceChoice,
+    request: &Request,
+) -> Result<ChosenSession, DiscoveryError> {
+    resolve_all(claude_root, antigravity_root, None, choice, request)
+}
+
+/// Resolves a session across optional Claude Code, Antigravity CLI, and OpenCode
+/// roots according to `choice`.
+pub fn resolve_all(
+    claude_root: Option<&Path>,
+    antigravity_root: Option<&Path>,
+    opencode_root: Option<&Path>,
     choice: SourceChoice,
     request: &Request,
 ) -> Result<ChosenSession, DiscoveryError> {
@@ -252,25 +286,57 @@ pub fn resolve_multi(
                 searched: PathBuf::from(".gemini/antigravity-cli"),
             }),
         },
+        SourceChoice::OpenCode => match opencode_root {
+            Some(r) => resolve_opencode(r, request),
+            None => Err(DiscoveryError::NoSession {
+                searched: PathBuf::from(".local/share/opencode/opencode.db"),
+            }),
+        },
         SourceChoice::Auto => {
-            let claude_res = claude_root.map(|r| resolve_claude(r, request));
-            let agy_res = antigravity_root.map(|r| resolve_antigravity(r, request));
-            match (claude_res, agy_res) {
-                (Some(Ok(c)), Some(Ok(a))) => {
-                    let c_mtime = file_mtime(&c.path);
-                    let a_mtime = file_mtime(&a.path);
-                    if a_mtime > c_mtime { Ok(a) } else { Ok(c) }
+            let results = [
+                claude_root.map(|r| resolve_claude(r, request)),
+                antigravity_root.map(|r| resolve_antigravity(r, request)),
+                opencode_root.map(|r| resolve_opencode(r, request)),
+            ];
+            let mut best: Option<(ChosenSession, Option<SystemTime>)> = None;
+            let mut first_perm: Option<DiscoveryError> = None;
+            let mut combined_err: Option<DiscoveryError> = None;
+            for res in results.into_iter().flatten() {
+                match res {
+                    Ok(chosen) => {
+                        let mtime = file_mtime(&chosen.path);
+                        let replace = match &best {
+                            None => true,
+                            Some((_, best_mtime)) => mtime > *best_mtime,
+                        };
+                        if replace {
+                            best = Some((chosen, mtime));
+                        }
+                    }
+                    Err(e @ DiscoveryError::PermissionDenied { .. }) => {
+                        if first_perm.is_none() {
+                            first_perm = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        combined_err = Some(match combined_err {
+                            None => e,
+                            Some(prev) => combine_errors(prev, e),
+                        });
+                    }
                 }
-                (Some(Ok(c)), _) => Ok(c),
-                (_, Some(Ok(a))) => Ok(a),
-                (Some(Err(e @ DiscoveryError::PermissionDenied { .. })), _)
-                | (_, Some(Err(e @ DiscoveryError::PermissionDenied { .. }))) => Err(e),
-                (Some(Err(ce)), Some(Err(ae))) => Err(combine_errors(ce, ae)),
-                (Some(Err(e)), None) | (None, Some(Err(e))) => Err(e),
-                (None, None) => Err(DiscoveryError::NoSession {
-                    searched: PathBuf::from(".claude / .gemini/antigravity-cli"),
-                }),
             }
+            if let Some((chosen, _)) = best {
+                return Ok(chosen);
+            }
+            if let Some(perm) = first_perm {
+                return Err(perm);
+            }
+            Err(combined_err.unwrap_or_else(|| DiscoveryError::NoSession {
+                searched: PathBuf::from(
+                    ".claude / .gemini/antigravity-cli / .local/share/opencode",
+                ),
+            }))
         }
     }
 }
@@ -334,7 +400,12 @@ fn resolve_explicit_file(
         SourceChoice::Auto => detect_format_of_file(file),
         SourceChoice::Claude => SourceKind::Claude,
         SourceChoice::Antigravity => SourceKind::Antigravity,
+        SourceChoice::OpenCode => SourceKind::OpenCode,
     };
+    if source == SourceKind::OpenCode {
+        let parent = file.parent().unwrap_or_else(|| Path::new("."));
+        return resolve_opencode(parent, request);
+    }
     let (session, directory) = if source == SourceKind::Antigravity {
         if let Some((inferred_root, id)) = antigravity_parts_from_transcript(file) {
             let dir = lookup_workspace_for_session(

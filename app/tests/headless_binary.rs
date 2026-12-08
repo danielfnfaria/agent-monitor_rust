@@ -26,7 +26,8 @@ fn headless_prints_summary_and_exits_with_zero() {
         "completed=1",
         "session idle",
         "tokens input=10",
-        "unrecognized=38",
+        // `ai-title` in `session_basic` is now recognized (38 -> 37).
+        "unrecognized=37",
         "measurement:",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");

@@ -812,9 +812,12 @@ fn box_fills_exactly_the_reserved_rectangle_at_several_widths() {
 #[test]
 fn the_border_counts_toward_the_height_of_each_candidate_step() {
     // Three running agents that are children of the session: the full node asks for 3 lines
-    // each (1 of content and 2 of border; the name goes in the title). With 3x3 tree
-    // lines it stays full; below that the placer degrades to the
-    // mark instead of hiding an agent.
+    // each (1 of content and 2 of border; the name goes in the title).
+    // On a wide terminal:
+    // - 9 lines (3*3): fits in 1 column at Stage::Full.
+    // - 7 lines (2*3 + 1 bus): wraps into 2 columns (2+1) at Stage::Full.
+    // - 4 lines (1*3 + 1 bus): wraps into 3 columns (1+1+1) at Stage::Full.
+    // - 3 lines (< 1*3 + 1 bus): 3-line bordered nodes no longer fit even wrapped, so Mark takes over.
     use app::tui::layout::LOG_FLOOR;
     let i = synthetic(&common::synthetic::fan(3, 0));
     // border 2 + title 1 + legend 1 + footer 1 + log at the floor + tree.
@@ -822,10 +825,21 @@ fn the_border_counts_toward_the_height_of_each_candidate_step() {
     let q = layout(&i, 200, fixed + 9);
     assert_eq!((q.graph.stage, q.graph.hidden), (Stage::Full, 0));
     assert_eq!(q.graph.node_height, 3);
-    // One line fewer: three 3-line nodes no longer fit; the mark takes over.
-    let q = layout(&i, 200, fixed + 8);
-    assert_eq!((q.graph.stage, q.graph.hidden), (Stage::Mark, 0));
-    assert_eq!(q.graph.node_height, 1);
+    assert_eq!(q.graph.wrap_columns, 1);
+
+    let q2 = layout(&i, 200, fixed + 7);
+    assert_eq!((q2.graph.stage, q2.graph.hidden), (Stage::Full, 0));
+    assert_eq!(q2.graph.node_height, 3);
+    assert_eq!(q2.graph.wrap_columns, 2);
+
+    let q3 = layout(&i, 200, fixed + 4);
+    assert_eq!((q3.graph.stage, q3.graph.hidden), (Stage::Full, 0));
+    assert_eq!(q3.graph.node_height, 3);
+    assert_eq!(q3.graph.wrap_columns, 3);
+
+    let q_mark = layout(&i, 200, fixed + 3);
+    assert_eq!((q_mark.graph.stage, q_mark.graph.hidden), (Stage::Mark, 0));
+    assert_eq!(q_mark.graph.node_height, 1);
 }
 
 #[test]
@@ -914,6 +928,7 @@ fn model_abbreviated_only_in_display_and_unknown_name_appears_whole() {
         ("claude-sonnet-5-5", "sonnet-5.5"),
         ("claude-haiku-4-5", "haiku-4.5"),
         ("claude-sonnet-4", "sonnet-4"),
+        ("claude-opus-4-6[1m]", "opus-4.6[1m]"),
         // Does not match: appears whole, never cut or rewritten.
         ("claude-sonnet-4-20250514", "claude-sonnet-4-20250514"),
         ("claude-opus-5-5-20260101", "claude-opus-5-5-20260101"),

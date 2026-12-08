@@ -18,7 +18,7 @@
 //! timer: nothing outlives the screen. Everything that is an outside effect comes in through the
 //! [`Environment`] trait, so the loop runs without a TTY or a real clock.
 
-use super::config::{MAX_FRAME_RATE, MIN_FRAME_RATE};
+use super::config::{Config, MAX_FRAME_RATE, MIN_FRAME_RATE};
 use super::console::{self, Console, Effect};
 use super::cpu_meter::{Meter, indicator_text};
 use super::divider::{Divider, Geometry, Gesture, LIMITS};
@@ -231,6 +231,21 @@ pub struct Parameters {
     pub theme: Theme,
     /// Configuration messages to show in the footer.
     pub config_warnings: Vec<String>,
+    /// Initial view state (defaults from `[view]` in `config.toml`).
+    pub initial_view: View,
+}
+
+impl Parameters {
+    /// Builds loop parameters from a resolved [`Config`].
+    pub fn from_config(config: Config) -> Self {
+        let initial_view = config.initial_view();
+        Self {
+            frame_rate: config.frame_rate,
+            theme: config.theme,
+            config_warnings: config.warnings.into_iter().map(|w| w.message).collect(),
+            initial_view,
+        }
+    }
 }
 
 /// How the loop ended.
@@ -326,7 +341,11 @@ where
     W: io::Write,
 {
     let mut policy = Policy::new(parameters.frame_rate);
-    let mut view = View::default();
+    // Calm 2 Hz (every 500ms) ticker for the idle liveness indicator (`z  ` -> `z. ` -> `z..`)
+    // rendered beside the corner provider logo in `boxes_only` mode.
+    let mut idle_logo_scheduler = Scheduler::new(2);
+    let mut corner_logo_shown = true;
+    let mut view = parameters.initial_view;
     let mut draws = 0u64;
     let mut busy = Regime::default();
     let mut idle = Regime::default();
@@ -379,6 +398,13 @@ where
             resized,
             key,
         });
+        let has_provider = super::layout::has_provider_brand(
+            observer.state().platform(),
+            observer.state().model(),
+        );
+        let idle_logo_active =
+            view.boxes_only && !has_work(time_key) && has_provider && corner_logo_shown;
+        let idle_logo_tick = idle_logo_scheduler.advance(now, idle_logo_active);
         resized = false;
         key = false;
         let (before, was_busy) = previous;
@@ -391,7 +417,7 @@ where
         );
         previous = (now, Some(busy_now));
 
-        if decision.draw {
+        if decision.draw || idle_logo_tick {
             let snapshot =
                 Snapshot::from_observer(observer, parameters.theme.clone(), view, utc, cpu)
                     .with_tick(decision.tick)
@@ -403,6 +429,7 @@ where
             let mut viewport = (0u16, 0u16);
             let mut frame_style = None;
             let mut sprite_placements = Vec::new();
+            let mut drawn_corner_logo = false;
             terminal
                 .draw(|term_frame| {
                     let area = term_frame.area();
@@ -410,12 +437,25 @@ where
                     let frame = layout(&snapshot, area.width, area.height);
                     geometry = Geometry::from_frame(&frame);
                     frame_style = Some((frame.text, frame.background));
+                    drawn_corner_logo = frame.corner_logo.is_some();
                     if suppress_pixel_sprites {
                         sprite_placements = frame.graph.sprite_placements.clone();
+                        if let Some(logo) = &frame.corner_logo {
+                            sprite_placements.push(logo.sprite_placement);
+                        }
                     }
                     draw_with_gfx(term_frame, &frame, suppress_pixel_sprites);
                 })
                 .map_err(draw_error)?;
+            corner_logo_shown = drawn_corner_logo;
+            if !corner_logo_shown {
+                idle_logo_scheduler.advance(now, false);
+            } else if view.boxes_only
+                && !has_work(time_key)
+                && idle_logo_scheduler.deadline(now).is_none()
+            {
+                idle_logo_scheduler.advance(now, true);
+            }
             if let Some(session) = gfx.as_deref_mut() {
                 let placements = if view.help {
                     &[][..]
@@ -436,10 +476,13 @@ where
             }
         }
 
-        // The deadline is the nearest between the polling and the animation tick.
+        // The deadline is the nearest between the polling and any active animation tick.
         let now = environment.now();
         let mut limit = next_poll.saturating_sub(now);
         if let Some(tick) = policy.scheduler().deadline(now) {
+            limit = limit.min(tick);
+        }
+        if let Some(tick) = idle_logo_scheduler.deadline(now) {
             limit = limit.min(tick);
         }
         let mut event = environment.wait(limit)?;
@@ -480,7 +523,11 @@ where
                     // asks for a frame, and the whole burst is drained in this `while` before
                     // going back to the top: at most one draw per cycle (D-e). With no frame
                     // drawn yet there is no geometry, and the input is ignored.
-                    if let Some(geo) = geometry {
+                    // In boxes-only mode there is no graph/log divider on screen; preserve
+                    // the user's previous divider choice untouched for when they exit.
+                    if view.boxes_only {
+                        divider.cancel_drag();
+                    } else if let Some(geo) = geometry {
                         key |= match (touch, action) {
                             (KeyInput::Mouse { gesture, line }, _) => {
                                 divider.gesture(gesture, line, geo, LIMITS)

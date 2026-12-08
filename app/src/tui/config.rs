@@ -7,6 +7,7 @@
 //! whatever could not be applied keeps the terminal color (`Color::Reset`).
 //! The environment (`XDG_CONFIG_HOME`, `HOME`) comes in as a parameter.
 
+use super::layout::{HorizontalAlign, View};
 use super::theme::{Theme, color_from_text};
 use ratatui::style::Color;
 use std::fmt;
@@ -69,13 +70,62 @@ pub const MIN_FRAME_RATE: u32 = 1;
 /// indicator gains nothing and the CPU cost grows with the rate (D3, D11).
 pub const MAX_FRAME_RATE: u32 = 30;
 
+/// Initial view configuration (`[view]` in `config.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewConfig {
+    /// Start in boxes-only mode (`b` toggles). Defaults to `true`.
+    pub boxes_only: bool,
+    /// Horizontal alignment of the boxes (`a`/`s`/`d`). Defaults to `Left`.
+    pub align: HorizontalAlign,
+    /// Show session name on the top border when the title bar is hidden (`l` toggles).
+    /// Defaults to `true`.
+    pub border_info: bool,
+    /// Show the top title bar and bottom status bar in log mode (`boxes_only = false`).
+    /// Defaults to `false`.
+    pub bars: bool,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            boxes_only: true,
+            align: HorizontalAlign::Left,
+            border_info: true,
+            bars: false,
+        }
+    }
+}
+
+impl ViewConfig {
+    /// Builds the initial [`View`] from this configuration.
+    pub fn to_view(self) -> View {
+        View {
+            boxes_only: self.boxes_only,
+            align: self.align,
+            border_info: self.border_info,
+            hide_bars: !self.bars,
+            ..View::default()
+        }
+    }
+}
+
 /// Everything the configuration file decides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub theme: Theme,
     /// Animation frames per second, always within `[MIN_FRAME_RATE, MAX_FRAME_RATE]`.
     pub frame_rate: u32,
+    /// Initial view settings (`[view]`).
+    pub view: ViewConfig,
     pub warnings: Vec<Warning>,
+}
+
+impl Config {
+    /// Initial [`View`] resolved from `[view]` (defaults to `boxes_only = true`,
+    /// `align = Left`, `border_info = true`).
+    pub fn initial_view(&self) -> View {
+        self.view.to_view()
+    }
 }
 
 impl Default for Config {
@@ -83,18 +133,22 @@ impl Default for Config {
         Self {
             theme: Theme::default(),
             frame_rate: DEFAULT_FRAME_RATE,
+            view: ViewConfig::default(),
             warnings: Vec::new(),
         }
     }
 }
 
 /// Top-level keys.
-const ROOT_KEYS: [&str; 3] = ["theme", "themes", "frame_rate"];
+const ROOT_KEYS: [&str; 4] = ["theme", "themes", "frame_rate", "view"];
+
+/// Keys accepted inside `[view]`.
+const VIEW_KEYS: [&str; 4] = ["boxes_only", "align", "border_info", "bars"];
 
 /// Each theme color key, in English, and where it lands in the [`Theme`].
 type Field = fn(&mut Theme) -> &mut Color;
 
-const COLORS: [(&str, Field); 21] = [
+const COLORS: [(&str, Field); 22] = [
     ("text", |t| &mut t.text),
     ("background", |t| &mut t.background),
     ("border", |t| &mut t.border),
@@ -115,6 +169,7 @@ const COLORS: [(&str, Field); 21] = [
     ("bar_background", |t| &mut t.bar_background),
     ("bar_claude", |t| &mut t.bar_claude),
     ("bar_antigravity", |t| &mut t.bar_antigravity),
+    ("bar_opencode", |t| &mut t.bar_opencode),
     ("bar_text", |t| &mut t.bar_text),
 ];
 
@@ -171,12 +226,69 @@ pub fn resolve(content: &str) -> Config {
         warnings.push(Warning::new(format!("unknown field: {key}")));
     }
     let frame_rate = read_rate(root.get("frame_rate"), &mut warnings);
+    let view = read_view(root.get("view"), &mut warnings);
     let theme = theme_from_table(&root, &mut warnings);
     Config {
         theme,
         frame_rate,
+        view,
         warnings,
     }
+}
+
+/// Reads `[view]`: `boxes_only` (bool, default `true`), `align` (`left`|`center`|`right`,
+/// default `left`), `border_info` (bool, default `true`), and `bars` (bool, default `false`).
+/// Invalid types, unknown alignment names, or unknown keys produce a one-line warning and keep defaults.
+fn read_view(value: Option<&toml::Value>, warnings: &mut Vec<Warning>) -> ViewConfig {
+    let mut cfg = ViewConfig::default();
+    let Some(value) = value else {
+        return cfg;
+    };
+    let toml::Value::Table(fields) = value else {
+        warnings.push(Warning::new("field view: expected a table"));
+        return cfg;
+    };
+    for (key, val) in fields {
+        if !VIEW_KEYS.contains(&key.as_str()) {
+            warnings.push(Warning::new(format!(
+                "unknown field: view.{}",
+                one_line(key, 40)
+            )));
+            continue;
+        }
+        match key.as_str() {
+            "boxes_only" => match val.as_bool() {
+                Some(b) => cfg.boxes_only = b,
+                None => warnings.push(Warning::new(format!(
+                    "field view.boxes_only: value {} ignored (expected boolean); using true",
+                    one_line(&val.to_string(), 40)
+                ))),
+            },
+            "border_info" => match val.as_bool() {
+                Some(b) => cfg.border_info = b,
+                None => warnings.push(Warning::new(format!(
+                    "field view.border_info: value {} ignored (expected boolean); using true",
+                    one_line(&val.to_string(), 40)
+                ))),
+            },
+            "bars" => match val.as_bool() {
+                Some(b) => cfg.bars = b,
+                None => warnings.push(Warning::new(format!(
+                    "field view.bars: value {} ignored (expected boolean); using false",
+                    one_line(&val.to_string(), 40)
+                ))),
+            },
+            "align" => match val.as_str().and_then(HorizontalAlign::from_name) {
+                Some(align) => cfg.align = align,
+                None => warnings.push(Warning::new(format!(
+                    "field view.align: value {} ignored (expected left, center, or right); using left",
+                    one_line(&val.to_string(), 40)
+                ))),
+            },
+            _ => {}
+        }
+    }
+    cfg
 }
 
 /// The theme the table declares; whatever could not be applied keeps the terminal's.

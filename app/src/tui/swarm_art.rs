@@ -1,10 +1,11 @@
-//! Pixel-art mascot sprites (Antigravity Swarm Bees & Claude Code Octopuses)
-//! and deterministic per-agent color palettes.
+//! Pixel-art mascot sprites (Antigravity Swarm Bees, Antigravity Monsters &
+//! Claude Code Octopuses) and deterministic per-agent color palettes.
 //!
 //! Pure data and const pixel grids (zero I/O, zero per-frame allocations for
 //! sprite rendering). Activated when observing an Antigravity session with at
-//! least one `kind == Some("swarm")` node (Bees) or a Claude Code session with
-//! at least one agent/subagent in the tree (Octopuses).
+//! least one `kind == Some("swarm")` node (Bees for swarm workers, Monsters for
+//! regular subagents), a regular Antigravity session with subagents (Monsters),
+//! or a Claude Code session with at least one agent/subagent in the tree (Octopuses).
 
 use super::graph::sanitize;
 use super::layout::{Snapshot, short_id};
@@ -87,72 +88,97 @@ pub const GEMINI_PALETTE: BeePalette = BeePalette {
     stripe: Color::Rgb(0x8B, 0x5C, 0xF6),
 };
 
-/// Vibrant Swarm board roster palette (blue/indigo, cyan/teal, orange/coral,
-/// purple/violet, pink/rose, mint/green, sky/cerulean, coral/red).
+/// Google / Antigravity corner chibi horned blue creature palette:
+/// - `light`  = Specular sky blue (#78B9FF)
+/// - `body`   = Gemini/Google blue (#4285F4)
+/// - `shade`  = Deep cobalt blue (#2A58B5)
+/// - `stripe` = Crisp dark navy outline (#162C5C)
+pub const GOOGLE_CREATURE_PALETTE: BeePalette = BeePalette {
+    accent: Color::Rgb(0x42, 0x85, 0xF4),
+    light: Color::Rgb(0x78, 0xB9, 0xFF),
+    body: Color::Rgb(0x42, 0x85, 0xF4),
+    shade: Color::Rgb(0x2A, 0x58, 0xB5),
+    stripe: Color::Rgb(0x16, 0x2C, 0x5C),
+};
+
+/// OpenCode Lead Robot & Terminal corner badge vivid emerald palette.
+pub const OPENCODE_LEAD_PALETTE: BeePalette = BeePalette {
+    accent: Color::Rgb(0x2E, 0xE6, 0x7D),
+    light: Color::Rgb(0xA3, 0xF7, 0xC5),
+    body: Color::Rgb(0x10, 0xB9, 0x81),
+    shade: Color::Rgb(0x04, 0x78, 0x57),
+    stripe: Color::Rgb(0x0D, 0x2B, 0x22),
+};
+
+/// Warm ivory highlight for the Google chibi creature's two cute horns (`#FFF4D6`).
+pub const HORN_IVORY: Color = Color::Rgb(0xFF, 0xF4, 0xD6);
+
+/// Vibrant, high-saturation agent roster palette (electric indigo, vivid teal,
+/// vibrant orange, vivid violet, hot pink, emerald green, electric sky, coral red).
 pub const WORKER_PALETTES: [BeePalette; 8] = [
-    // 0: Blue / Indigo (#6c8cff)
+    // 0: Electric Indigo / Blue (#5b82ff)
     BeePalette {
-        accent: Color::Rgb(0x6C, 0x8C, 0xFF),
-        light: Color::Rgb(0xA8, 0xC0, 0xFF),
-        body: Color::Rgb(0x5C, 0x7C, 0xFA),
-        shade: Color::Rgb(0x36, 0x4F, 0xC7),
-        stripe: Color::Rgb(0x1A, 0x23, 0x4A),
+        accent: Color::Rgb(0x5B, 0x82, 0xFF),
+        light: Color::Rgb(0x99, 0xB5, 0xFF),
+        body: Color::Rgb(0x4C, 0x6E, 0xF5),
+        shade: Color::Rgb(0x2B, 0x44, 0xB8),
+        stripe: Color::Rgb(0x16, 0x20, 0x4A),
     },
-    // 1: Cyan / Teal (#4fd1c5)
+    // 1: Vivid Teal / Cyan (#20e3ce)
     BeePalette {
-        accent: Color::Rgb(0x4F, 0xD1, 0xC5),
-        light: Color::Rgb(0x9F, 0xF5, 0xEB),
-        body: Color::Rgb(0x2D, 0xD4, 0xBF),
-        shade: Color::Rgb(0x0F, 0x76, 0x6E),
-        stripe: Color::Rgb(0x13, 0x2E, 0x33),
+        accent: Color::Rgb(0x20, 0xE3, 0xCE),
+        light: Color::Rgb(0x8C, 0xF8, 0xEC),
+        body: Color::Rgb(0x14, 0xD9, 0xC4),
+        shade: Color::Rgb(0x0B, 0x7A, 0x72),
+        stripe: Color::Rgb(0x0E, 0x2C, 0x30),
     },
-    // 2: Orange / Coral (#f6ad55)
+    // 2: Vibrant Orange (#ff922b)
     BeePalette {
-        accent: Color::Rgb(0xF6, 0xAD, 0x55),
-        light: Color::Rgb(0xFF, 0xD8, 0xA8),
-        body: Color::Rgb(0xF5, 0x82, 0x31),
-        shade: Color::Rgb(0xC2, 0x41, 0x0C),
-        stripe: Color::Rgb(0x3D, 0x1E, 0x12),
+        accent: Color::Rgb(0xFF, 0x92, 0x2B),
+        light: Color::Rgb(0xFF, 0xD0, 0x99),
+        body: Color::Rgb(0xF7, 0x7F, 0x1E),
+        shade: Color::Rgb(0xC4, 0x48, 0x08),
+        stripe: Color::Rgb(0x3D, 0x1C, 0x0E),
     },
-    // 3: Purple / Violet (#b794f4)
+    // 3: Vivid Purple / Violet (#b469ff)
     BeePalette {
-        accent: Color::Rgb(0xB7, 0x94, 0xF4),
-        light: Color::Rgb(0xE0, 0xC8, 0xFF),
-        body: Color::Rgb(0xA8, 0x55, 0xF7),
-        shade: Color::Rgb(0x6B, 0x21, 0xA8),
-        stripe: Color::Rgb(0x2A, 0x16, 0x42),
+        accent: Color::Rgb(0xB4, 0x69, 0xFF),
+        light: Color::Rgb(0xDE, 0xC0, 0xFF),
+        body: Color::Rgb(0xA3, 0x4B, 0xFF),
+        shade: Color::Rgb(0x68, 0x1E, 0xB0),
+        stripe: Color::Rgb(0x28, 0x12, 0x42),
     },
-    // 4: Pink / Rose (#f687b3)
+    // 4: Hot Pink / Rose (#ff4d9e)
     BeePalette {
-        accent: Color::Rgb(0xF6, 0x87, 0xB3),
-        light: Color::Rgb(0xFF, 0xC2, 0xDC),
-        body: Color::Rgb(0xEC, 0x48, 0x99),
-        shade: Color::Rgb(0x9D, 0x17, 0x4D),
-        stripe: Color::Rgb(0x3D, 0x16, 0x29),
+        accent: Color::Rgb(0xFF, 0x4D, 0x9E),
+        light: Color::Rgb(0xFF, 0xB3, 0xD6),
+        body: Color::Rgb(0xEC, 0x38, 0x8B),
+        shade: Color::Rgb(0x9E, 0x14, 0x50),
+        stripe: Color::Rgb(0x3D, 0x12, 0x26),
     },
-    // 5: Mint / Green (#68d391)
+    // 5: Vivid Emerald / Green (#2ee67d)
     BeePalette {
-        accent: Color::Rgb(0x68, 0xD3, 0x91),
-        light: Color::Rgb(0xB9, 0xF6, 0xCA),
-        body: Color::Rgb(0x34, 0xD3, 0x99),
-        shade: Color::Rgb(0x04, 0x78, 0x57),
-        stripe: Color::Rgb(0x12, 0x33, 0x26),
+        accent: Color::Rgb(0x2E, 0xE6, 0x7D),
+        light: Color::Rgb(0xA3, 0xF7, 0xC5),
+        body: Color::Rgb(0x20, 0xD4, 0x6E),
+        shade: Color::Rgb(0x06, 0x7A, 0x44),
+        stripe: Color::Rgb(0x0F, 0x33, 0x21),
     },
-    // 6: Sky / Cerulean (#63b3ed)
+    // 6: Electric Sky / Azure (#33b5ff)
     BeePalette {
-        accent: Color::Rgb(0x63, 0xB3, 0xED),
-        light: Color::Rgb(0xBA, 0xE6, 0xFD),
-        body: Color::Rgb(0x38, 0xBD, 0xF8),
-        shade: Color::Rgb(0x03, 0x69, 0xA1),
-        stripe: Color::Rgb(0x12, 0x2A, 0x3D),
+        accent: Color::Rgb(0x33, 0xB5, 0xFF),
+        light: Color::Rgb(0xA8, 0xE1, 0xFF),
+        body: Color::Rgb(0x1F, 0xA6, 0xF8),
+        shade: Color::Rgb(0x02, 0x66, 0xA8),
+        stripe: Color::Rgb(0x0E, 0x27, 0x3D),
     },
-    // 7: Coral / Red (#fc8181)
+    // 7: Vivid Coral / Red (#ff5a5f)
     BeePalette {
-        accent: Color::Rgb(0xFC, 0x81, 0x81),
-        light: Color::Rgb(0xFE, 0xCA, 0xCA),
-        body: Color::Rgb(0xF8, 0x71, 0x71),
-        shade: Color::Rgb(0xB9, 0x1C, 0x1C),
-        stripe: Color::Rgb(0x3D, 0x18, 0x18),
+        accent: Color::Rgb(0xFF, 0x5A, 0x5F),
+        light: Color::Rgb(0xFF, 0xB8, 0xBA),
+        body: Color::Rgb(0xF4, 0x43, 0x4A),
+        shade: Color::Rgb(0xB5, 0x1A, 0x20),
+        stripe: Color::Rgb(0x3D, 0x14, 0x16),
     },
 ];
 
@@ -182,20 +208,23 @@ const EYE_DARK: Color = Color::Rgb(0x14, 0x12, 0x1A);
 pub enum MascotKind {
     Bee,
     Octopus,
+    Robot,
 }
 
 /// Platform-specific root icon for sessions that do not activate a full
-/// multi-agent mascot tree (Antigravity/Gemini without swarm workers, or
-/// Claude Code solo session with an empty agent tree).
+/// multi-agent mascot tree (Antigravity/Gemini without swarm workers,
+/// Claude Code solo session, or OpenCode solo session with an empty agent tree).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoloRootIcon {
     Gemini,
     Claude,
+    OpenCode,
 }
 
 /// Shared contract: selects the active mascot tree for `snapshot`:
 /// - Antigravity session with at least one `kind == Some("swarm")` node -> `Bee`
 /// - Claude Code session with at least one agent/subagent in the tree -> `Octopus`
+/// - OpenCode session with at least one subagent in the tree -> `Robot`
 /// - Otherwise `None` (standard single `main session` view).
 pub fn active_mascot(snapshot: &Snapshot) -> Option<MascotKind> {
     match snapshot.session.platform {
@@ -203,6 +232,7 @@ pub fn active_mascot(snapshot: &Snapshot) -> Option<MascotKind> {
             Some(MascotKind::Bee)
         }
         Some(SessionPlatform::ClaudeCode) if !snapshot.tree.is_empty() => Some(MascotKind::Octopus),
+        Some(SessionPlatform::OpenCode) if !snapshot.tree.is_empty() => Some(MascotKind::Robot),
         _ => None,
     }
 }
@@ -210,6 +240,7 @@ pub fn active_mascot(snapshot: &Snapshot) -> Option<MascotKind> {
 /// Selects the solo-session root icon when [`active_mascot`] is `None`:
 /// - Antigravity without swarm workers -> `Gemini`
 /// - Claude Code with empty tree -> `Claude`
+/// - OpenCode with empty tree -> `OpenCode`
 /// - Unknown platform (`None`) -> `None`
 pub fn solo_root_icon(snapshot: &Snapshot) -> Option<SoloRootIcon> {
     if active_mascot(snapshot).is_some() {
@@ -218,6 +249,7 @@ pub fn solo_root_icon(snapshot: &Snapshot) -> Option<SoloRootIcon> {
     match snapshot.session.platform {
         Some(SessionPlatform::Antigravity) => Some(SoloRootIcon::Gemini),
         Some(SessionPlatform::ClaudeCode) => Some(SoloRootIcon::Claude),
+        Some(SessionPlatform::OpenCode) => Some(SoloRootIcon::OpenCode),
         None => None,
     }
 }
@@ -268,6 +300,36 @@ pub fn octopus_palette(agent: &AgentView) -> BeePalette {
 /// Effective palette for a Claude Code subagent given its lifecycle state.
 pub fn effective_octopus_palette(agent: &AgentView) -> BeePalette {
     effective_worker_palette(octopus_palette_key(agent), agent.state)
+}
+
+/// Deterministic palette lookup key for an Antigravity regular subagent (Monster).
+pub fn monster_palette_key(agent: &AgentView) -> &str {
+    agent.id.as_str()
+}
+
+/// Deterministic vibrant palette for an Antigravity regular subagent (Monster).
+pub fn monster_palette(agent: &AgentView) -> BeePalette {
+    worker_palette(monster_palette_key(agent))
+}
+
+/// Effective palette for an Antigravity regular subagent (Monster) given its lifecycle state.
+pub fn effective_monster_palette(agent: &AgentView) -> BeePalette {
+    effective_worker_palette(monster_palette_key(agent), agent.state)
+}
+
+/// Deterministic palette lookup key for an OpenCode subagent (Robot).
+pub fn robot_palette_key(agent: &AgentView) -> &str {
+    agent.id.as_str()
+}
+
+/// Deterministic vibrant palette for an OpenCode subagent (Robot).
+pub fn robot_palette(agent: &AgentView) -> BeePalette {
+    worker_palette(robot_palette_key(agent))
+}
+
+/// Effective palette for an OpenCode subagent (Robot) given its lifecycle state.
+pub fn effective_robot_palette(agent: &AgentView) -> BeePalette {
+    effective_worker_palette(robot_palette_key(agent), agent.state)
 }
 
 /// Deterministic palette index for a worker roster name (FNV-1a 64-bit).
@@ -344,14 +406,15 @@ enum Pixel {
     WingShade,
     CrownBright,
     CrownDark,
+    Horn,
 }
 
 type PixelGrid = [[Pixel; SPRITE_WIDTH]; SPRITE_HEIGHT * 2];
 
 // Shorthand aliases so the const pixel grids read visually like pixel art.
 use Pixel::{
-    Body as B, CrownBright as C, CrownDark as K, Empty as O, Eye as E, Light as L, Shade as D,
-    Stripe as S, WingLight as W, WingShade as V,
+    Body as B, CrownBright as C, CrownDark as K, Empty as O, Eye as E, Horn as H, Light as L,
+    Shade as D, Stripe as S, WingLight as W, WingShade as V,
 };
 
 /// Queen Bee (wings up / frame 0): 3-prong gold crown + flapping wing + striped body.
@@ -458,6 +521,94 @@ const OCTOPUS_AGENT_STOPPED: PixelGrid = [
     [D, O, D, O, D],
 ];
 
+/// Awake regular Antigravity Monster (spiky-eared fanged pixel monster, pose 0).
+const MONSTER_AGENT_0: PixelGrid = [
+    [L, O, L, O, B],
+    [S, E, B, E, S],
+    [B, L, H, L, B],
+    [O, D, O, D, O],
+];
+
+/// Awake regular Antigravity Monster (arms raised / happy hop, pose 1).
+const MONSTER_AGENT_1: PixelGrid = [
+    [L, O, B, O, B],
+    [L, E, B, E, B],
+    [S, L, H, L, S],
+    [D, O, O, O, D],
+];
+
+/// Sleeping / waiting Antigravity Monster (`z` drawn at cell (0, 0)).
+const MONSTER_AGENT_SLEEP: PixelGrid = [
+    [O, O, L, O, B],
+    [O, S, B, S, S],
+    [S, L, B, L, S],
+    [O, D, O, D, O],
+];
+
+/// Stopped / unknown Antigravity Monster (no `z`, resting stance).
+const MONSTER_AGENT_STOPPED: PixelGrid = [
+    [L, O, L, O, B],
+    [S, E, B, E, S],
+    [S, D, B, D, S],
+    [O, S, O, S, O],
+];
+
+/// OpenCode Lead Robot (crowned, busy pose 0).
+const ROBOT_LEAD_0: PixelGrid = [
+    [O, C, K, C, O],
+    [S, L, E, L, S],
+    [B, S, B, S, B],
+    [O, D, O, D, O],
+];
+
+/// OpenCode Lead Robot (crowned, busy pose 1 — arms raised).
+const ROBOT_LEAD_1: PixelGrid = [
+    [O, C, K, C, O],
+    [B, L, E, L, B],
+    [S, B, L, B, S],
+    [D, O, O, O, D],
+];
+
+/// OpenCode Lead Robot (crowned, idle/sleeping; `z` at cell (0, 0)).
+const ROBOT_LEAD_SLEEP: PixelGrid = [
+    [O, C, K, C, O],
+    [O, S, E, S, S],
+    [S, B, D, B, S],
+    [O, D, O, D, O],
+];
+
+/// OpenCode Agent Robot (antenna + glowing visor eyes, pose 0).
+const ROBOT_AGENT_0: PixelGrid = [
+    [O, O, L, O, O],
+    [S, L, E, L, S],
+    [B, S, B, S, B],
+    [O, D, O, D, O],
+];
+
+/// OpenCode Agent Robot (antenna + arms raised / hop, pose 1).
+const ROBOT_AGENT_1: PixelGrid = [
+    [O, O, H, O, O],
+    [B, L, E, L, B],
+    [S, B, L, B, S],
+    [D, O, O, O, D],
+];
+
+/// OpenCode Agent Robot (sleeping; `z` at cell (0, 0)).
+const ROBOT_AGENT_SLEEP: PixelGrid = [
+    [O, O, L, O, O],
+    [O, S, E, S, S],
+    [S, B, D, B, S],
+    [O, D, O, D, O],
+];
+
+/// OpenCode Agent Robot (stopped / unknown, no `z`).
+const ROBOT_AGENT_STOPPED: PixelGrid = [
+    [O, O, S, O, O],
+    [S, B, E, B, S],
+    [S, D, S, D, S],
+    [O, S, O, S, O],
+];
+
 /// Which bee variant to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeeKind {
@@ -468,6 +619,19 @@ pub enum BeeKind {
 /// Which octopus variant to render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OctopusKind {
+    Lead { busy: bool, tick: u64 },
+    Agent { state: AgentState, tick: u64 },
+}
+
+/// Which regular Antigravity monster (chibi horned creature) variant to render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonsterKind {
+    Agent { state: AgentState, tick: u64 },
+}
+
+/// Which OpenCode robot variant to render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RobotKind {
     Lead { busy: bool, tick: u64 },
     Agent { state: AgentState, tick: u64 },
 }
@@ -492,6 +656,7 @@ const fn resolve_pixel(pixel: Pixel, palette: BeePalette, muted_wing: bool) -> O
         }),
         Pixel::CrownBright => Some(CROWN_BRIGHT),
         Pixel::CrownDark => Some(CROWN_DARK),
+        Pixel::Horn => Some(HORN_IVORY),
     }
 }
 
@@ -714,6 +879,171 @@ pub fn render_mini_octopus(
     }
 }
 
+/// Renders a full 5x2 half-block pixel-art monster (chibi horned creature)
+/// sprite onto a stack-allocated matrix (zero heap allocations).
+pub fn render_monster(
+    kind: MonsterKind,
+    palette: BeePalette,
+) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let (grid, sleeping) = match kind {
+        MonsterKind::Agent { state, tick } => match state {
+            AgentState::Running => {
+                let g = if tick % 2 == 0 {
+                    &MONSTER_AGENT_0
+                } else {
+                    &MONSTER_AGENT_1
+                };
+                (g, false)
+            }
+            AgentState::Completed => (&MONSTER_AGENT_SLEEP, true),
+            AgentState::Interrupted | AgentState::Unknown => (&MONSTER_AGENT_STOPPED, false),
+        },
+    };
+    render_pixel_grid(grid, palette, false, sleeping)
+}
+
+/// Compact 2-cell half-block micro-monster for degraded 3-line cards and 1-row marks.
+pub fn render_mini_monster(
+    kind: MonsterKind,
+    palette: BeePalette,
+) -> [SpriteGlyph; MINI_BEE_WIDTH] {
+    match kind {
+        MonsterKind::Agent { state, tick } => match state {
+            AgentState::Running => [
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.light),
+                    bg: Some(if tick % 2 == 0 {
+                        palette.body
+                    } else {
+                        palette.shade
+                    }),
+                },
+                SpriteGlyph {
+                    ch: if tick % 2 == 0 { '▄' } else { '▀' },
+                    fg: Some(HORN_IVORY),
+                    bg: Some(palette.body),
+                },
+            ],
+            AgentState::Completed => [
+                SpriteGlyph {
+                    ch: 'z',
+                    fg: Some(SLEEP_MUTED),
+                    bg: None,
+                },
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.light),
+                    bg: Some(palette.body),
+                },
+            ],
+            AgentState::Interrupted | AgentState::Unknown => [
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.body),
+                    bg: Some(palette.stripe),
+                },
+                SpriteGlyph {
+                    ch: '▄',
+                    fg: Some(palette.stripe),
+                    bg: None,
+                },
+            ],
+        },
+    }
+}
+
+/// Renders a full 5x2 half-block pixel-art robot sprite onto a stack-allocated
+/// matrix (zero heap allocations).
+pub fn render_robot(
+    kind: RobotKind,
+    palette: BeePalette,
+) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let (grid, sleeping) = match kind {
+        RobotKind::Lead { busy, tick } => {
+            if busy {
+                let g = if tick % 2 == 0 {
+                    &ROBOT_LEAD_0
+                } else {
+                    &ROBOT_LEAD_1
+                };
+                (g, false)
+            } else {
+                (&ROBOT_LEAD_SLEEP, true)
+            }
+        }
+        RobotKind::Agent { state, tick } => match state {
+            AgentState::Running => {
+                let g = if tick % 2 == 0 {
+                    &ROBOT_AGENT_0
+                } else {
+                    &ROBOT_AGENT_1
+                };
+                (g, false)
+            }
+            AgentState::Completed => (&ROBOT_AGENT_SLEEP, true),
+            AgentState::Interrupted | AgentState::Unknown => (&ROBOT_AGENT_STOPPED, false),
+        },
+    };
+    render_pixel_grid(grid, palette, false, sleeping)
+}
+
+/// Compact 2-cell half-block micro-robot for degraded 3-line cards and 1-row marks.
+pub fn render_mini_robot(kind: RobotKind, palette: BeePalette) -> [SpriteGlyph; MINI_BEE_WIDTH] {
+    match kind {
+        RobotKind::Lead { .. } => [
+            SpriteGlyph {
+                ch: '▀',
+                fg: Some(CROWN_BRIGHT),
+                bg: Some(palette.body),
+            },
+            SpriteGlyph {
+                ch: '▀',
+                fg: Some(CROWN_BRIGHT),
+                bg: Some(palette.shade),
+            },
+        ],
+        RobotKind::Agent { state, tick } => match state {
+            AgentState::Running => [
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.light),
+                    bg: Some(EYE_DARK),
+                },
+                SpriteGlyph {
+                    ch: if tick % 2 == 0 { '▀' } else { '▄' },
+                    fg: Some(palette.light),
+                    bg: Some(palette.body),
+                },
+            ],
+            AgentState::Completed => [
+                SpriteGlyph {
+                    ch: 'z',
+                    fg: Some(SLEEP_MUTED),
+                    bg: None,
+                },
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.body),
+                    bg: Some(EYE_DARK),
+                },
+            ],
+            AgentState::Interrupted | AgentState::Unknown => [
+                SpriteGlyph {
+                    ch: '▀',
+                    fg: Some(palette.body),
+                    bg: Some(palette.stripe),
+                },
+                SpriteGlyph {
+                    ch: '▄',
+                    fg: Some(palette.stripe),
+                    bg: None,
+                },
+            ],
+        },
+    }
+}
+
 /// Compact 2-cell half-block micro-bee for degraded 3-line cards.
 pub fn render_mini_bee(kind: BeeKind, palette: BeePalette) -> [SpriteGlyph; MINI_BEE_WIDTH] {
     match kind {
@@ -875,6 +1205,124 @@ pub fn render_gemini_logo(busy: bool, tick: u64) -> [[SpriteGlyph; SPRITE_WIDTH]
     render_pixel_grid(grid, GEMINI_PALETTE, false, false)
 }
 
+/// 5x4 half-block grids for the compact Chibi Claude Octopus (C-B) corner logo.
+const CHIBI_OCTOPUS_0: PixelGrid = [
+    [O, L, L, B, O],
+    [S, E, B, E, S],
+    [S, B, B, B, S],
+    [B, O, D, O, B],
+];
+
+const CHIBI_OCTOPUS_1: PixelGrid = [
+    [O, L, L, B, O],
+    [S, E, B, E, S],
+    [S, B, B, B, S],
+    [O, B, O, D, O],
+];
+
+/// Sleeping Chibi Octopus corner logo (closed serene eyes, tucked stubby tentacles, no baked-in `z`).
+const CHIBI_OCTOPUS_IDLE: PixelGrid = [
+    [O, L, L, B, O],
+    [S, S, B, S, S],
+    [S, B, B, B, S],
+    [O, D, B, D, O],
+];
+
+/// Renders the 5x2 half-block Chibi Claude Octopus (C-B) corner logo in
+/// [`CLAUDE_LEAD_PALETTE`]. When `busy` is false, renders the serene sleeping pose
+/// **without** a baked-in static `z` so the animated `z..` beside it is never duplicated.
+pub fn render_claude_corner_logo(
+    busy: bool,
+    tick: u64,
+) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let grid = if !busy {
+        &CHIBI_OCTOPUS_IDLE
+    } else if tick % 2 == 0 {
+        &CHIBI_OCTOPUS_0
+    } else {
+        &CHIBI_OCTOPUS_1
+    };
+    render_pixel_grid(grid, CLAUDE_LEAD_PALETTE, false, false)
+}
+
+/// 5x4 half-block grids for the compact Google/Antigravity Chibi blue horned creature corner logo.
+const CHIBI_GOOGLE_0: PixelGrid = [
+    [H, L, L, B, H],
+    [S, E, B, E, S],
+    [S, B, B, B, S],
+    [O, D, O, D, O],
+];
+
+const CHIBI_GOOGLE_1: PixelGrid = [
+    [H, L, L, B, H],
+    [S, E, L, E, S],
+    [S, B, B, B, S],
+    [D, O, O, O, D],
+];
+
+/// Sleeping Google chibi blue horned creature (closed serene eyes, resting paws, no baked-in `z`).
+const CHIBI_GOOGLE_IDLE: PixelGrid = [
+    [H, L, L, B, H],
+    [S, S, B, S, S],
+    [S, B, B, B, S],
+    [O, D, O, D, O],
+];
+
+/// Renders the 5x2 half-block Google/Antigravity chibi blue horned creature corner logo
+/// in [`GOOGLE_CREATURE_PALETTE`] with ivory horns ([`HORN_IVORY`]).
+pub fn render_google_corner_logo(
+    busy: bool,
+    tick: u64,
+) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let grid = if !busy {
+        &CHIBI_GOOGLE_IDLE
+    } else if tick % 2 == 0 {
+        &CHIBI_GOOGLE_0
+    } else {
+        &CHIBI_GOOGLE_1
+    };
+    render_pixel_grid(grid, GOOGLE_CREATURE_PALETTE, false, false)
+}
+
+/// 5x4 half-block grids for the OpenCode retro terminal (`>_`) corner badge
+/// (visually distinct from the pixel Robot card mascot).
+const CORNER_OPENCODE_0: PixelGrid = [
+    [S, B, B, B, S],
+    [S, L, E, E, S],
+    [S, E, E, L, S],
+    [O, D, B, D, O],
+];
+
+const CORNER_OPENCODE_1: PixelGrid = [
+    [S, B, B, B, S],
+    [S, L, E, E, S],
+    [S, E, L, H, S],
+    [O, D, B, D, O],
+];
+
+const CORNER_OPENCODE_IDLE: PixelGrid = [
+    [S, D, D, D, S],
+    [S, B, E, E, S],
+    [S, E, E, E, S],
+    [O, S, D, S, O],
+];
+
+/// Renders the 5x2 half-block OpenCode terminal (`>_`) corner logo in
+/// [`OPENCODE_LEAD_PALETTE`].
+pub fn render_opencode_corner_logo(
+    busy: bool,
+    tick: u64,
+) -> [[SpriteGlyph; SPRITE_WIDTH]; SPRITE_HEIGHT] {
+    let grid = if !busy {
+        &CORNER_OPENCODE_IDLE
+    } else if tick % 2 == 0 {
+        &CORNER_OPENCODE_0
+    } else {
+        &CORNER_OPENCODE_1
+    };
+    render_pixel_grid(grid, OPENCODE_LEAD_PALETTE, false, false)
+}
+
 /// Compact 2-cell Gemini sparkle badge for degraded 3-line cards.
 pub fn render_mini_gemini_logo(busy: bool, tick: u64) -> [SpriteGlyph; MINI_BEE_WIDTH] {
     [
@@ -935,7 +1383,7 @@ const CLOUD_WING_2: [u8; 4] = [0xB8, 0xD0, 0xF0, 0xD0];
 const CLOUD_WING_3: [u8; 4] = [0x8D, 0xA8, 0xCC, 0xBC];
 
 /// Per-palette Kitty ID stride; must exceed every `SpriteVariant::slot_index`.
-pub const SPRITE_VARIANT_STRIDE: u32 = 32;
+pub const SPRITE_VARIANT_STRIDE: u32 = 64;
 
 /// Specific mascot animation/pose variant for HD terminal graphics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -968,10 +1416,39 @@ pub enum SpriteVariant {
     GeminiLogoWorking1,
     GeminiLogoIdle,
     MiniGeminiLogo,
+    CornerClaudeWorking0,
+    CornerClaudeWorking1,
+    CornerClaudeIdle,
+    CornerGoogleWorking0,
+    CornerGoogleWorking1,
+    CornerGoogleIdle,
+    MonsterAgentWorking0,
+    MonsterAgentWorking1,
+    MonsterAgentWaiting,
+    MonsterAgentStopped,
+    MiniMonsterWorking0,
+    MiniMonsterWorking1,
+    MiniMonsterWaiting,
+    MiniMonsterStopped,
+    CornerOpenCodeWorking0,
+    CornerOpenCodeWorking1,
+    CornerOpenCodeIdle,
+    RobotLeadWorking0,
+    RobotLeadWorking1,
+    RobotLeadWaiting,
+    RobotAgentWorking0,
+    RobotAgentWorking1,
+    RobotAgentWaiting,
+    RobotAgentStopped,
+    MiniRobotLead,
+    MiniRobotWorking0,
+    MiniRobotWorking1,
+    MiniRobotWaiting,
+    MiniRobotStopped,
 }
 
 impl SpriteVariant {
-    /// Stable slot index (`0..28`, strictly below [`SPRITE_VARIANT_STRIDE`]) used to derive collision-free Kitty image IDs.
+    /// Stable slot index (`0..57`, strictly below [`SPRITE_VARIANT_STRIDE`]) used to derive collision-free Kitty image IDs.
     pub const fn slot_index(self) -> u32 {
         match self {
             Self::QueenWorking0 => 0,
@@ -994,14 +1471,43 @@ impl SpriteVariant {
             Self::OctopusAgentStopped => 17,
             Self::MiniOctopusLead => 18,
             Self::MiniOctopusWorking0 => 19,
+            Self::MiniOctopusWorking1 => 23,
             Self::MiniOctopusWaiting => 20,
             Self::MiniOctopusStopped => 21,
             Self::MiniWorkerWorking1 => 22,
-            Self::MiniOctopusWorking1 => 23,
             Self::GeminiLogoWorking0 => 24,
             Self::GeminiLogoWorking1 => 25,
             Self::GeminiLogoIdle => 26,
             Self::MiniGeminiLogo => 27,
+            Self::CornerClaudeWorking0 => 28,
+            Self::CornerClaudeWorking1 => 29,
+            Self::CornerClaudeIdle => 30,
+            Self::CornerGoogleWorking0 => 31,
+            Self::CornerGoogleWorking1 => 32,
+            Self::CornerGoogleIdle => 33,
+            Self::MonsterAgentWorking0 => 34,
+            Self::MonsterAgentWorking1 => 35,
+            Self::MonsterAgentWaiting => 36,
+            Self::MonsterAgentStopped => 37,
+            Self::MiniMonsterWorking0 => 38,
+            Self::MiniMonsterWorking1 => 39,
+            Self::MiniMonsterWaiting => 40,
+            Self::MiniMonsterStopped => 41,
+            Self::CornerOpenCodeWorking0 => 42,
+            Self::CornerOpenCodeWorking1 => 43,
+            Self::CornerOpenCodeIdle => 44,
+            Self::RobotLeadWorking0 => 45,
+            Self::RobotLeadWorking1 => 46,
+            Self::RobotLeadWaiting => 47,
+            Self::RobotAgentWorking0 => 48,
+            Self::RobotAgentWorking1 => 49,
+            Self::RobotAgentWaiting => 50,
+            Self::RobotAgentStopped => 51,
+            Self::MiniRobotLead => 52,
+            Self::MiniRobotWorking0 => 53,
+            Self::MiniRobotWorking1 => 54,
+            Self::MiniRobotWaiting => 55,
+            Self::MiniRobotStopped => 56,
         }
     }
 
@@ -1019,11 +1525,24 @@ impl SpriteVariant {
                 | Self::MiniOctopusWaiting
                 | Self::MiniOctopusStopped
                 | Self::MiniGeminiLogo
+                | Self::MiniMonsterWorking0
+                | Self::MiniMonsterWorking1
+                | Self::MiniMonsterWaiting
+                | Self::MiniMonsterStopped
+                | Self::MiniRobotLead
+                | Self::MiniRobotWorking0
+                | Self::MiniRobotWorking1
+                | Self::MiniRobotWaiting
+                | Self::MiniRobotStopped
         )
     }
 }
 
 const _: () = assert!(SpriteVariant::MiniGeminiLogo.slot_index() < SPRITE_VARIANT_STRIDE);
+const _: () = assert!(SpriteVariant::CornerClaudeIdle.slot_index() < SPRITE_VARIANT_STRIDE);
+const _: () = assert!(SpriteVariant::CornerGoogleIdle.slot_index() < SPRITE_VARIANT_STRIDE);
+const _: () = assert!(SpriteVariant::MiniMonsterStopped.slot_index() < SPRITE_VARIANT_STRIDE);
+const _: () = assert!(SpriteVariant::MiniRobotStopped.slot_index() < SPRITE_VARIANT_STRIDE);
 
 /// Lifecycle brightness/saturation modifier for a worker palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1057,6 +1576,8 @@ pub enum PaletteKey {
     Queen,
     ClaudeLead,
     Gemini,
+    Google,
+    OpenCodeLead,
     Worker { index: u8, tone: PaletteTone },
 }
 
@@ -1068,13 +1589,15 @@ impl PaletteKey {
         }
     }
 
-    /// Stable palette index (`0..=26`) used to derive collision-free Kitty image IDs.
+    /// Stable palette index (`0..=28`) used to derive collision-free Kitty image IDs.
     pub const fn slot_index(self) -> u32 {
         match self {
             Self::Queen => 0,
             Self::ClaudeLead => 1,
             Self::Gemini => 2,
             Self::Worker { index, tone } => 3 + (index as u32) * 3 + tone.slot_offset(),
+            Self::Google => 27,
+            Self::OpenCodeLead => 28,
         }
     }
 
@@ -1084,6 +1607,8 @@ impl PaletteKey {
             Self::Queen => QUEEN_PALETTE,
             Self::ClaudeLead => CLAUDE_LEAD_PALETTE,
             Self::Gemini => GEMINI_PALETTE,
+            Self::Google => GOOGLE_CREATURE_PALETTE,
+            Self::OpenCodeLead => OPENCODE_LEAD_PALETTE,
             Self::Worker { index, tone } => {
                 let base = WORKER_PALETTES[(index as usize) % WORKER_PALETTES.len()];
                 match tone {
@@ -1139,6 +1664,7 @@ enum HdPx {
     CrownDark,
     CrownRuby,
     SleepZ,
+    Horn,
 }
 
 const fn color_to_rgba(color: Color, alpha: u8) -> [u8; 4] {
@@ -1190,6 +1716,7 @@ const fn resolve_hd_px(px: HdPx, palette: BeePalette, muted_wing: bool) -> [u8; 
         HdPx::CrownDark => color_to_rgba(CROWN_DARK, 0xFF),
         HdPx::CrownRuby => CROWN_RUBY_RGBA,
         HdPx::SleepZ => color_to_rgba(SLEEP_MUTED, 0xFF),
+        HdPx::Horn => color_to_rgba(HORN_IVORY, 0xFF),
     }
 }
 
@@ -1198,8 +1725,8 @@ mod hd_grids {
         HD_LOGICAL_HEIGHT, HD_LOGICAL_WIDTH, HdPx,
         HdPx::{
             Blush as R, Body as B, CrownBright as C, CrownDark as K, CrownRuby as J, Empty as O,
-            Eye as E, Glint as G, Light as L, Shade as D, SleepZ as Z, Stripe as S, Wing0 as W0,
-            Wing1 as W1, Wing2 as W2, Wing3 as W3,
+            Eye as E, Glint as G, Horn as H, Light as L, Shade as D, SleepZ as Z, Stripe as S,
+            Wing0 as W0, Wing1 as W1, Wing2 as W2, Wing3 as W3,
         },
         MINI_LOGICAL_SIZE,
     };
@@ -1668,6 +2195,473 @@ mod hd_grids {
         [O, O, O, D, D, O, O, O],
         [O, O, O, S, S, O, O, O],
     ];
+
+    /// 20x16 HD Chibi Claude Octopus (C-B) corner logo: round cute dome with specular
+    /// shine, crisp dark outline, rosy cheeks, shiny awake eyes, and stubby tentacles.
+    pub(super) const HD_CORNER_CLAUDE_WORKING_0: HdGrid = [
+        [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+        [O, O, O, O, S, S, L, L, L, L, B, B, B, B, S, S, O, O, O, O],
+        [O, O, O, S, L, L, G, G, L, L, L, B, B, B, B, B, S, O, O, O],
+        [O, O, S, L, L, G, L, L, L, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, L, L, L, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, S, L, L, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O],
+        [O, S, L, B, B, G, E, B, B, B, B, B, B, G, E, B, B, D, S, O],
+        [O, S, L, B, B, E, E, B, B, B, B, B, B, E, E, B, B, D, S, O],
+        [O, S, B, B, R, R, B, B, B, B, B, B, B, B, R, R, B, D, S, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, O, S, D, B, B, B, B, B, B, B, B, B, D, D, S, O, O, O],
+        [O, O, S, B, D, S, B, D, S, B, D, S, B, D, S, B, D, S, O, O],
+        [O, S, B, D, S, O, S, D, S, O, S, D, S, O, S, D, B, S, O, O],
+        [O, S, D, S, O, O, O, S, O, O, O, S, O, O, O, S, D, S, O, O],
+        [O, O, S, O, O, O, O, O, O, O, O, O, O, O, O, O, S, O, O, O],
+    ];
+
+    pub(super) const HD_CORNER_CLAUDE_WORKING_1: HdGrid = [
+        [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+        [O, O, O, O, S, S, L, L, L, L, B, B, B, B, S, S, O, O, O, O],
+        [O, O, O, S, L, L, G, G, L, L, L, B, B, B, B, B, S, O, O, O],
+        [O, O, S, L, L, G, L, L, L, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, L, L, L, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, S, L, L, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O],
+        [O, S, L, B, B, G, E, B, B, B, B, B, B, G, E, B, B, D, S, O],
+        [O, S, L, B, B, E, E, B, B, B, B, B, B, E, E, B, B, D, S, O],
+        [O, S, B, B, R, R, B, B, B, B, B, B, B, B, R, R, B, D, S, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, O, S, D, B, B, B, B, B, B, B, B, B, D, D, S, O, O, O],
+        [O, S, B, D, S, B, D, S, B, D, S, B, D, S, B, D, S, O, O, O],
+        [O, S, D, S, O, S, D, S, O, S, D, S, O, S, D, B, S, O, O, O],
+        [O, O, S, O, O, O, S, O, O, O, S, O, O, O, S, D, S, O, O, O],
+        [O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, S, O, O, O, O],
+    ];
+
+    /// Sleeping Chibi Claude Octopus (closed serene eyes, tucked tentacles, NO baked-in `z`).
+    pub(super) const HD_CORNER_CLAUDE_IDLE: HdGrid = [
+        [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+        [O, O, O, O, S, S, L, L, L, L, B, B, B, B, S, S, O, O, O, O],
+        [O, O, O, S, L, L, G, G, L, L, L, B, B, B, B, B, S, O, O, O],
+        [O, O, S, L, L, G, L, L, L, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, L, L, L, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, S, L, L, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O],
+        [O, S, L, B, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O],
+        [O, S, L, B, B, E, E, B, B, B, B, B, B, E, E, B, B, D, S, O],
+        [O, S, B, B, R, R, B, B, B, B, B, B, B, B, R, R, B, D, S, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, O, S, D, B, B, B, B, B, B, B, B, B, D, D, S, O, O, O],
+        [O, O, O, S, B, D, S, B, D, S, B, D, S, B, D, S, O, O, O, O],
+        [O, O, O, O, S, D, S, O, S, D, S, O, S, D, S, O, O, O, O, O],
+        [O, O, O, O, O, S, O, O, O, S, O, O, O, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O],
+    ];
+
+    /// 20x16 HD Google/Antigravity Chibi blue horned creature corner logo:
+    /// two ivory horns (`H`) on top, glossy blue chibi dome, rosy cheeks, stubby paws.
+    pub(super) const HD_CORNER_GOOGLE_WORKING_0: HdGrid = [
+        [O, O, O, O, H, H, O, O, O, O, O, O, O, O, H, H, O, O, O, O],
+        [O, O, O, H, H, H, S, O, O, O, O, O, O, S, H, H, H, O, O, O],
+        [O, O, O, O, H, H, S, S, S, S, S, S, S, S, H, H, O, O, O, O],
+        [O, O, O, O, S, S, L, L, L, L, B, B, B, B, S, S, O, O, O, O],
+        [O, O, O, S, L, L, G, G, L, L, L, B, B, B, B, B, S, O, O, O],
+        [O, O, S, L, L, G, L, L, L, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, L, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, S, L, B, B, G, E, B, B, B, B, B, B, G, E, B, B, D, S, O],
+        [O, S, L, B, B, E, E, B, B, B, B, B, B, E, E, B, B, D, S, O],
+        [O, S, B, B, R, R, B, B, B, B, B, B, B, B, R, R, B, D, S, O],
+        [O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, O, O, S, D, B, B, B, B, B, B, B, B, B, D, D, S, O, O, O],
+        [O, O, O, O, S, S, D, D, S, S, S, S, D, D, S, S, O, O, O, O],
+        [O, O, O, O, S, B, D, S, O, O, O, O, S, D, B, S, O, O, O, O],
+        [O, O, O, O, O, S, S, O, O, O, O, O, O, S, S, O, O, O, O, O],
+    ];
+
+    /// Subtle 1px bounce / paw-lift active frame 1 for the Google chibi horned creature.
+    pub(super) const HD_CORNER_GOOGLE_WORKING_1: HdGrid = [
+        [O, O, O, H, H, O, O, O, O, O, O, O, O, O, O, H, H, O, O, O],
+        [O, O, O, H, H, H, S, S, S, S, S, S, S, S, H, H, H, O, O, O],
+        [O, O, O, O, S, S, L, L, L, L, B, B, B, B, S, S, O, O, O, O],
+        [O, O, O, S, L, L, G, G, L, L, L, B, B, B, B, B, S, O, O, O],
+        [O, O, S, L, L, G, L, L, L, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, L, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, S, L, B, B, G, E, B, B, B, B, B, B, G, E, B, B, D, S, O],
+        [O, S, L, B, B, E, E, B, B, B, B, B, B, E, E, B, B, D, S, O],
+        [O, S, B, B, R, R, B, B, B, B, B, B, B, B, R, R, B, D, S, O],
+        [O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, O, O, S, D, B, B, B, B, B, B, B, B, B, D, D, S, O, O, O],
+        [O, O, O, S, B, D, S, S, S, S, S, S, S, S, D, B, S, O, O, O],
+        [O, O, O, O, S, S, O, O, O, O, O, O, O, O, S, S, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O, O],
+    ];
+
+    /// Sleeping Google chibi blue horned creature (closed serene eyes, resting paws, NO baked-in `z`).
+    pub(super) const HD_CORNER_GOOGLE_IDLE: HdGrid = [
+        [O, O, O, O, H, H, O, O, O, O, O, O, O, O, H, H, O, O, O, O],
+        [O, O, O, H, H, H, S, O, O, O, O, O, O, S, H, H, H, O, O, O],
+        [O, O, O, O, H, H, S, S, S, S, S, S, S, S, H, H, O, O, O, O],
+        [O, O, O, O, S, S, L, L, L, L, B, B, B, B, S, S, O, O, O, O],
+        [O, O, O, S, L, L, G, G, L, L, L, B, B, B, B, B, S, O, O, O],
+        [O, O, S, L, L, G, L, L, L, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, L, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, S, L, B, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O],
+        [O, S, L, B, B, E, E, B, B, B, B, B, B, E, E, B, B, D, S, O],
+        [O, S, B, B, R, R, B, B, B, B, B, B, B, B, R, R, B, D, S, O],
+        [O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, B, D, D, S, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, B, B, D, S, O, O],
+        [O, O, O, S, D, B, B, B, B, B, B, B, B, B, D, D, S, O, O, O],
+        [O, O, O, O, S, S, D, D, S, S, S, S, D, D, S, S, O, O, O, O],
+        [O, O, O, O, S, B, D, S, O, O, O, O, S, D, B, S, O, O, O, O],
+        [O, O, O, O, O, S, S, O, O, O, O, O, O, S, S, O, O, O, O, O],
+    ];
+
+    /// 20x16 HD compact cute spiky-eared fanged pixel Monster (centered ~10x11 body
+    /// matching Bee/Octopus visual scale, distinct from the corner Google horned creature).
+    pub(super) const HD_MONSTER_AGENT_WORKING_0: HdGrid = [
+        [O; HD_LOGICAL_WIDTH],
+        [O; HD_LOGICAL_WIDTH],
+        [O; HD_LOGICAL_WIDTH],
+        [O, O, O, O, O, O, O, O, S, O, O, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, S, S, O, S, L, B, S, O, S, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, L, L, L, B, B, B, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, S, L, G, L, B, B, D, S, O, O, O, O, O, O],
+        [O, O, O, O, O, S, L, G, E, B, B, G, E, B, D, S, O, O, O, O],
+        [O, O, O, O, O, S, L, E, E, B, B, E, E, B, D, S, O, O, O, O],
+        [O, O, O, S, L, B, S, R, B, S, S, B, R, S, B, D, S, O, O, O],
+        [O, O, O, O, S, S, B, B, H, B, B, H, B, D, S, S, O, O, O, O],
+        [O, O, O, O, O, S, B, L, L, L, L, L, L, D, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, D, L, L, L, L, D, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, S, B, D, S, S, D, B, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, S, S, O, O, S, S, O, O, O, O, O, O, O],
+        [O; HD_LOGICAL_WIDTH],
+    ];
+
+    /// Frame 1: compact monster cheers with arms raised up and does a tiny 1px happy hop!
+    pub(super) const HD_MONSTER_AGENT_WORKING_1: HdGrid = [
+        [O; HD_LOGICAL_WIDTH],
+        [O; HD_LOGICAL_WIDTH],
+        [O, O, O, O, O, O, O, O, S, O, O, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, S, S, O, S, L, B, S, O, S, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, L, L, L, B, B, B, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, S, L, G, L, B, B, D, S, O, O, O, O, O, O],
+        [O, O, O, S, L, S, L, G, E, B, B, G, E, B, S, D, S, O, O, O],
+        [O, O, O, O, S, S, L, E, E, B, B, E, E, B, S, S, O, O, O, O],
+        [O, O, O, O, O, S, B, R, B, S, S, B, R, D, S, O, O, O, O, O],
+        [O, O, O, O, O, S, B, B, H, B, B, H, B, D, S, O, O, O, O, O],
+        [O, O, O, O, O, S, B, L, L, L, L, L, L, D, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, D, L, L, L, L, D, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, S, B, D, S, S, D, B, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, S, S, O, O, S, S, O, O, O, O, O, O, O],
+        [O; HD_LOGICAL_WIDTH],
+        [O; HD_LOGICAL_WIDTH],
+    ];
+
+    /// Resting / stopped compact spiky-eared monster (closed serene eyes, tucked arms, no `z`).
+    pub(super) const HD_MONSTER_AGENT_STOPPED: HdGrid = [
+        [O; HD_LOGICAL_WIDTH],
+        [O; HD_LOGICAL_WIDTH],
+        [O; HD_LOGICAL_WIDTH],
+        [O, O, O, O, O, O, O, O, S, O, O, S, O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, S, S, O, S, L, B, S, O, S, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, L, L, L, B, B, B, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, S, L, G, L, B, B, D, S, O, O, O, O, O, O],
+        [O, O, O, O, O, S, L, B, B, B, B, B, B, B, D, S, O, O, O, O],
+        [O, O, O, O, O, S, L, E, E, B, B, E, E, B, D, S, O, O, O, O],
+        [O, O, O, O, O, S, B, R, B, B, B, B, R, B, D, S, O, O, O, O],
+        [O, O, O, O, O, S, B, B, B, S, S, B, B, D, S, O, O, O, O, O],
+        [O, O, O, O, O, S, B, L, L, L, L, L, L, D, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, D, L, L, L, L, D, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, S, B, D, S, S, D, B, S, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, S, S, O, O, S, S, O, O, O, O, O, O, O],
+        [O; HD_LOGICAL_WIDTH],
+    ];
+
+    const fn overlay_monster_z(mut g: HdGrid) -> HdGrid {
+        g[0][0] = Z;
+        g[0][1] = Z;
+        g[0][2] = Z;
+        g[1][2] = Z;
+        g[2][1] = Z;
+        g[3][0] = Z;
+        g[3][1] = Z;
+        g[3][2] = Z;
+        g
+    }
+
+    pub(super) const HD_MONSTER_AGENT_WAITING: HdGrid = overlay_monster_z(HD_MONSTER_AGENT_STOPPED);
+
+    pub(super) const HD_MINI_MONSTER_WORKING: MiniHdGrid = [
+        [O, O, O, O, O, O, O, O],
+        [O, S, O, S, S, O, S, O],
+        [O, O, S, L, B, S, O, O],
+        [O, S, L, G, E, D, S, O],
+        [O, S, R, H, H, R, S, O],
+        [O, O, S, L, L, S, O, O],
+        [O, O, S, D, D, S, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_MONSTER_WORKING_1: MiniHdGrid = [
+        [O, S, O, S, S, O, S, O],
+        [O, O, S, L, B, S, O, O],
+        [O, S, L, G, E, D, S, O],
+        [O, S, R, H, H, R, S, O],
+        [O, O, S, L, L, S, O, O],
+        [O, O, S, D, D, S, O, O],
+        [O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_MONSTER_WAITING: MiniHdGrid = [
+        [Z, Z, Z, O, O, O, O, O],
+        [O, Z, O, S, S, O, S, O],
+        [Z, Z, Z, L, B, S, O, O],
+        [O, S, L, E, E, D, S, O],
+        [O, S, R, B, B, R, S, O],
+        [O, O, S, L, L, S, O, O],
+        [O, O, S, D, D, S, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_MONSTER_STOPPED: MiniHdGrid = [
+        [O, O, O, O, O, O, O, O],
+        [O, S, O, S, S, O, S, O],
+        [O, O, S, L, B, S, O, O],
+        [O, S, L, E, E, D, S, O],
+        [O, S, R, B, B, R, S, O],
+        [O, O, S, L, L, S, O, O],
+        [O, O, S, D, D, S, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    /// 20x16 HD OpenCode retro terminal (`>_`) corner badge (distinct from the Robot card mascot).
+    pub(super) const HD_CORNER_OPENCODE_WORKING_0: HdGrid = [
+        [O; HD_LOGICAL_WIDTH],
+        [O, O, O, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, O, O],
+        [O, O, S, L, L, B, B, B, B, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, S, S, S, S, S, S, S, S, S, S, S, S, D, S, O, O],
+        [O, O, S, B, S, E, E, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, G, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, E, G, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, E, E, G, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, E, G, E, E, E, L, L, L, E, S, D, S, O, O],
+        [O, O, S, B, S, E, G, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, S, S, S, S, S, S, S, S, S, S, S, D, S, O, O],
+        [O, O, O, S, D, D, D, D, D, D, D, D, D, D, D, D, S, O, O, O],
+        [O, O, O, O, O, O, O, S, D, D, D, D, S, O, O, O, O, O, O, O],
+        [O, O, O, O, O, S, S, B, B, B, B, B, B, S, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+        [O; HD_LOGICAL_WIDTH],
+    ];
+
+    /// Frame 1: glowing cursor block pulses bright white (`G`).
+    pub(super) const HD_CORNER_OPENCODE_WORKING_1: HdGrid = [
+        [O; HD_LOGICAL_WIDTH],
+        [O, O, O, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, O, O],
+        [O, O, S, L, L, B, B, B, B, B, B, B, B, B, B, D, D, S, O, O],
+        [O, O, S, L, S, S, S, S, S, S, S, S, S, S, S, S, D, S, O, O],
+        [O, O, S, B, S, E, E, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, L, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, E, L, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, E, E, L, E, E, G, G, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, E, L, E, E, E, G, G, E, E, S, D, S, O, O],
+        [O, O, S, B, S, E, L, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, S, S, S, S, S, S, S, S, S, S, S, D, S, O, O],
+        [O, O, O, S, D, D, D, D, D, D, D, D, D, D, D, D, S, O, O, O],
+        [O, O, O, O, O, O, O, S, D, D, D, D, S, O, O, O, O, O, O, O],
+        [O, O, O, O, O, S, S, B, B, B, B, B, B, S, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+        [O; HD_LOGICAL_WIDTH],
+    ];
+
+    /// Idle OpenCode terminal corner badge (calm dim prompt, NO baked-in `z`).
+    pub(super) const HD_CORNER_OPENCODE_IDLE: HdGrid = [
+        [O; HD_LOGICAL_WIDTH],
+        [O, O, O, S, S, S, S, S, S, S, S, S, S, S, S, S, S, O, O, O],
+        [O, O, S, B, B, B, B, B, B, B, B, B, B, B, D, D, D, S, O, O],
+        [O, O, S, B, S, S, S, S, S, S, S, S, S, S, S, S, D, S, O, O],
+        [O, O, S, D, S, E, E, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, E, B, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, E, E, B, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, E, E, E, B, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, E, E, B, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, E, B, E, E, E, E, E, E, E, E, S, D, S, O, O],
+        [O, O, S, D, S, S, S, S, S, S, S, S, S, S, S, S, D, S, O, O],
+        [O, O, O, S, D, D, D, D, D, D, D, D, D, D, D, D, S, O, O, O],
+        [O, O, O, O, O, O, O, S, D, D, D, D, S, O, O, O, O, O, O, O],
+        [O, O, O, O, O, S, S, D, D, D, D, D, D, S, S, O, O, O, O, O],
+        [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+        [O; HD_LOGICAL_WIDTH],
+    ];
+
+    /// Compact 20x16 HD cute pixel Robot (`~10x11` body centered, matching Bee/Octopus/Monster scale).
+    const fn base_robot_grid(pose1: bool) -> HdGrid {
+        if !pose1 {
+            [
+                [O; HD_LOGICAL_WIDTH],
+                [O; HD_LOGICAL_WIDTH],
+                [O; HD_LOGICAL_WIDTH],
+                [O; HD_LOGICAL_WIDTH],
+                [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+                [O, O, O, O, O, S, L, L, L, B, B, B, B, D, S, O, O, O, O, O],
+                [O, O, O, O, S, B, S, E, E, E, E, E, E, S, D, S, O, O, O, O],
+                [O, O, O, O, S, B, S, E, G, L, E, G, L, S, D, S, O, O, O, O],
+                [O, O, O, O, O, S, B, S, E, E, E, E, S, D, S, O, O, O, O, O],
+                [O, O, O, O, O, O, S, S, B, B, B, D, S, S, O, O, O, O, O, O],
+                [O, O, O, S, L, S, B, B, L, R, L, B, D, S, D, S, O, O, O, O],
+                [O, O, O, O, S, S, B, B, B, B, B, D, D, S, S, O, O, O, O, O],
+                [O, O, O, O, O, O, S, D, D, D, D, D, S, O, O, O, O, O, O, O],
+                [O, O, O, O, O, O, S, B, S, O, O, S, D, S, O, O, O, O, O, O],
+                [O, O, O, O, O, O, O, S, O, O, O, O, S, O, O, O, O, O, O, O],
+                [O; HD_LOGICAL_WIDTH],
+            ]
+        } else {
+            [
+                [O; HD_LOGICAL_WIDTH],
+                [O; HD_LOGICAL_WIDTH],
+                [O; HD_LOGICAL_WIDTH],
+                [O, O, O, O, O, O, S, S, S, S, S, S, S, S, O, O, O, O, O, O],
+                [O, O, O, O, O, S, L, L, L, B, B, B, B, D, S, O, O, O, O, O],
+                [O, O, O, O, S, B, S, E, E, E, E, E, E, S, D, S, O, O, O, O],
+                [O, O, O, O, S, B, S, E, G, L, E, G, L, S, D, S, O, O, O, O],
+                [O, O, O, S, L, S, B, S, E, E, E, E, S, D, S, D, S, O, O, O],
+                [O, O, O, O, S, S, S, S, B, B, B, D, S, S, S, S, O, O, O, O],
+                [O, O, O, O, O, O, S, B, L, R, L, B, D, S, O, O, O, O, O, O],
+                [O, O, O, O, O, O, S, B, B, B, B, D, D, S, O, O, O, O, O, O],
+                [O, O, O, O, O, O, S, D, D, D, D, D, S, O, O, O, O, O, O, O],
+                [O, O, O, O, O, O, S, B, S, O, O, S, D, S, O, O, O, O, O, O],
+                [O, O, O, O, O, O, O, S, O, O, O, O, S, O, O, O, O, O, O, O],
+                [O; HD_LOGICAL_WIDTH],
+                [O; HD_LOGICAL_WIDTH],
+            ]
+        }
+    }
+
+    const fn overlay_robot_antenna(mut g: HdGrid, hopped: bool) -> HdGrid {
+        if !hopped {
+            g[2][9] = G;
+            g[2][10] = L;
+            g[3][9] = S;
+            g[3][10] = S;
+        } else {
+            g[1][9] = G;
+            g[1][10] = L;
+            g[2][9] = S;
+            g[2][10] = S;
+        }
+        g
+    }
+
+    const fn overlay_robot_crown(mut g: HdGrid, hopped: bool) -> HdGrid {
+        let base_y = if hopped { 0 } else { 1 };
+        g[base_y][8] = C;
+        g[base_y][10] = C;
+        g[base_y][12] = C;
+        g[base_y + 1][8] = C;
+        g[base_y + 1][9] = K;
+        g[base_y + 1][10] = J;
+        g[base_y + 1][11] = K;
+        g[base_y + 1][12] = C;
+        g[base_y + 2][8] = K;
+        g[base_y + 2][9] = K;
+        g[base_y + 2][10] = K;
+        g[base_y + 2][11] = K;
+        g[base_y + 2][12] = K;
+        g
+    }
+
+    const fn overlay_robot_sleeping(mut g: HdGrid, with_z: bool) -> HdGrid {
+        // Dim/closed horizontal visor eyes instead of bright white glints.
+        g[7][8] = B;
+        g[7][9] = B;
+        g[7][11] = B;
+        g[7][12] = B;
+        // Tuck arms inward.
+        g[10][3] = O;
+        g[10][4] = O;
+        g[10][5] = S;
+        g[10][14] = S;
+        g[10][15] = O;
+        g[11][4] = O;
+        g[11][5] = S;
+        g[11][14] = O;
+        if with_z {
+            g = overlay_monster_z(g);
+        }
+        g
+    }
+
+    pub(super) const HD_ROBOT_LEAD_WORKING_0: HdGrid =
+        overlay_robot_crown(base_robot_grid(false), false);
+    pub(super) const HD_ROBOT_LEAD_WORKING_1: HdGrid =
+        overlay_robot_crown(base_robot_grid(true), true);
+    pub(super) const HD_ROBOT_LEAD_WAITING: HdGrid =
+        overlay_robot_sleeping(overlay_robot_crown(base_robot_grid(false), false), true);
+    pub(super) const HD_ROBOT_AGENT_WORKING_0: HdGrid =
+        overlay_robot_antenna(base_robot_grid(false), false);
+    pub(super) const HD_ROBOT_AGENT_WORKING_1: HdGrid =
+        overlay_robot_antenna(base_robot_grid(true), true);
+    pub(super) const HD_ROBOT_AGENT_WAITING: HdGrid =
+        overlay_robot_sleeping(overlay_robot_antenna(base_robot_grid(false), false), true);
+    pub(super) const HD_ROBOT_AGENT_STOPPED: HdGrid =
+        overlay_robot_sleeping(overlay_robot_antenna(base_robot_grid(false), false), false);
+
+    pub(super) const HD_MINI_ROBOT_LEAD: MiniHdGrid = [
+        [O, O, C, O, C, O, C, O],
+        [O, O, K, K, J, K, K, O],
+        [O, S, L, L, B, B, S, O],
+        [O, S, E, G, E, G, S, O],
+        [O, O, S, B, R, D, S, O],
+        [O, O, S, B, B, D, S, O],
+        [O, O, S, D, O, D, S, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_ROBOT_WORKING: MiniHdGrid = [
+        [O, O, O, G, L, O, O, O],
+        [O, S, S, S, S, S, S, O],
+        [O, S, L, L, B, D, S, O],
+        [O, S, E, G, E, G, S, O],
+        [S, B, S, B, R, D, S, D],
+        [O, O, S, B, B, D, S, O],
+        [O, O, S, D, O, D, S, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_ROBOT_WORKING_1: MiniHdGrid = [
+        [O, O, O, G, L, O, O, O],
+        [O, S, S, S, S, S, S, O],
+        [S, B, L, L, B, D, S, D],
+        [O, S, E, G, E, G, S, O],
+        [O, O, S, B, R, D, S, O],
+        [O, O, S, D, O, D, S, O],
+        [O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_ROBOT_WAITING: MiniHdGrid = [
+        [Z, Z, Z, O, G, O, O, O],
+        [O, Z, O, S, S, S, S, O],
+        [Z, Z, Z, L, B, D, S, O],
+        [O, S, E, B, E, B, S, O],
+        [O, O, S, B, R, D, S, O],
+        [O, O, S, B, B, D, S, O],
+        [O, O, S, D, O, D, S, O],
+        [O, O, O, O, O, O, O, O],
+    ];
+
+    pub(super) const HD_MINI_ROBOT_STOPPED: MiniHdGrid = [
+        [O, O, O, S, S, O, O, O],
+        [O, S, S, S, S, S, S, O],
+        [O, S, L, B, B, D, S, O],
+        [O, S, E, B, E, B, S, O],
+        [O, O, S, B, D, D, S, O],
+        [O, O, S, D, O, D, S, O],
+        [O, O, O, O, O, O, O, O],
+        [O, O, O, O, O, O, O, O],
+    ];
 }
 
 fn upscale_nearest<const W: usize, const H: usize>(
@@ -1791,6 +2785,93 @@ pub fn rasterize_sprite_rgba(key: SpriteKey) -> RasterizedSprite {
         }
         SpriteVariant::GeminiLogoIdle => upscale_nearest(&hd_grids::HD_GEMINI_IDLE, palette, false),
         SpriteVariant::MiniGeminiLogo => upscale_nearest(&hd_grids::HD_MINI_GEMINI, palette, false),
+        SpriteVariant::CornerClaudeWorking0 => {
+            upscale_nearest(&hd_grids::HD_CORNER_CLAUDE_WORKING_0, palette, false)
+        }
+        SpriteVariant::CornerClaudeWorking1 => {
+            upscale_nearest(&hd_grids::HD_CORNER_CLAUDE_WORKING_1, palette, false)
+        }
+        SpriteVariant::CornerClaudeIdle => {
+            upscale_nearest(&hd_grids::HD_CORNER_CLAUDE_IDLE, palette, false)
+        }
+        SpriteVariant::CornerGoogleWorking0 => {
+            upscale_nearest(&hd_grids::HD_CORNER_GOOGLE_WORKING_0, palette, false)
+        }
+        SpriteVariant::CornerGoogleWorking1 => {
+            upscale_nearest(&hd_grids::HD_CORNER_GOOGLE_WORKING_1, palette, false)
+        }
+        SpriteVariant::CornerGoogleIdle => {
+            upscale_nearest(&hd_grids::HD_CORNER_GOOGLE_IDLE, palette, false)
+        }
+        SpriteVariant::MonsterAgentWorking0 => {
+            upscale_nearest(&hd_grids::HD_MONSTER_AGENT_WORKING_0, palette, false)
+        }
+        SpriteVariant::MonsterAgentWorking1 => {
+            upscale_nearest(&hd_grids::HD_MONSTER_AGENT_WORKING_1, palette, false)
+        }
+        SpriteVariant::MonsterAgentWaiting => {
+            upscale_nearest(&hd_grids::HD_MONSTER_AGENT_WAITING, palette, false)
+        }
+        SpriteVariant::MonsterAgentStopped => {
+            upscale_nearest(&hd_grids::HD_MONSTER_AGENT_STOPPED, palette, false)
+        }
+        SpriteVariant::MiniMonsterWorking0 => {
+            upscale_nearest(&hd_grids::HD_MINI_MONSTER_WORKING, palette, false)
+        }
+        SpriteVariant::MiniMonsterWorking1 => {
+            upscale_nearest(&hd_grids::HD_MINI_MONSTER_WORKING_1, palette, false)
+        }
+        SpriteVariant::MiniMonsterWaiting => {
+            upscale_nearest(&hd_grids::HD_MINI_MONSTER_WAITING, palette, false)
+        }
+        SpriteVariant::MiniMonsterStopped => {
+            upscale_nearest(&hd_grids::HD_MINI_MONSTER_STOPPED, palette, false)
+        }
+        SpriteVariant::CornerOpenCodeWorking0 => {
+            upscale_nearest(&hd_grids::HD_CORNER_OPENCODE_WORKING_0, palette, false)
+        }
+        SpriteVariant::CornerOpenCodeWorking1 => {
+            upscale_nearest(&hd_grids::HD_CORNER_OPENCODE_WORKING_1, palette, false)
+        }
+        SpriteVariant::CornerOpenCodeIdle => {
+            upscale_nearest(&hd_grids::HD_CORNER_OPENCODE_IDLE, palette, false)
+        }
+        SpriteVariant::RobotLeadWorking0 => {
+            upscale_nearest(&hd_grids::HD_ROBOT_LEAD_WORKING_0, palette, false)
+        }
+        SpriteVariant::RobotLeadWorking1 => {
+            upscale_nearest(&hd_grids::HD_ROBOT_LEAD_WORKING_1, palette, false)
+        }
+        SpriteVariant::RobotLeadWaiting => {
+            upscale_nearest(&hd_grids::HD_ROBOT_LEAD_WAITING, palette, false)
+        }
+        SpriteVariant::RobotAgentWorking0 => {
+            upscale_nearest(&hd_grids::HD_ROBOT_AGENT_WORKING_0, palette, false)
+        }
+        SpriteVariant::RobotAgentWorking1 => {
+            upscale_nearest(&hd_grids::HD_ROBOT_AGENT_WORKING_1, palette, false)
+        }
+        SpriteVariant::RobotAgentWaiting => {
+            upscale_nearest(&hd_grids::HD_ROBOT_AGENT_WAITING, palette, false)
+        }
+        SpriteVariant::RobotAgentStopped => {
+            upscale_nearest(&hd_grids::HD_ROBOT_AGENT_STOPPED, palette, false)
+        }
+        SpriteVariant::MiniRobotLead => {
+            upscale_nearest(&hd_grids::HD_MINI_ROBOT_LEAD, palette, false)
+        }
+        SpriteVariant::MiniRobotWorking0 => {
+            upscale_nearest(&hd_grids::HD_MINI_ROBOT_WORKING, palette, false)
+        }
+        SpriteVariant::MiniRobotWorking1 => {
+            upscale_nearest(&hd_grids::HD_MINI_ROBOT_WORKING_1, palette, false)
+        }
+        SpriteVariant::MiniRobotWaiting => {
+            upscale_nearest(&hd_grids::HD_MINI_ROBOT_WAITING, palette, false)
+        }
+        SpriteVariant::MiniRobotStopped => {
+            upscale_nearest(&hd_grids::HD_MINI_ROBOT_STOPPED, palette, false)
+        }
     }
 }
 
@@ -1992,6 +3073,35 @@ mod tests {
             SpriteVariant::GeminiLogoWorking1,
             SpriteVariant::GeminiLogoIdle,
             SpriteVariant::MiniGeminiLogo,
+            SpriteVariant::CornerClaudeWorking0,
+            SpriteVariant::CornerClaudeWorking1,
+            SpriteVariant::CornerClaudeIdle,
+            SpriteVariant::CornerGoogleWorking0,
+            SpriteVariant::CornerGoogleWorking1,
+            SpriteVariant::CornerGoogleIdle,
+            SpriteVariant::MonsterAgentWorking0,
+            SpriteVariant::MonsterAgentWorking1,
+            SpriteVariant::MonsterAgentWaiting,
+            SpriteVariant::MonsterAgentStopped,
+            SpriteVariant::MiniMonsterWorking0,
+            SpriteVariant::MiniMonsterWorking1,
+            SpriteVariant::MiniMonsterWaiting,
+            SpriteVariant::MiniMonsterStopped,
+            SpriteVariant::CornerOpenCodeWorking0,
+            SpriteVariant::CornerOpenCodeWorking1,
+            SpriteVariant::CornerOpenCodeIdle,
+            SpriteVariant::RobotLeadWorking0,
+            SpriteVariant::RobotLeadWorking1,
+            SpriteVariant::RobotLeadWaiting,
+            SpriteVariant::RobotAgentWorking0,
+            SpriteVariant::RobotAgentWorking1,
+            SpriteVariant::RobotAgentWaiting,
+            SpriteVariant::RobotAgentStopped,
+            SpriteVariant::MiniRobotLead,
+            SpriteVariant::MiniRobotWorking0,
+            SpriteVariant::MiniRobotWorking1,
+            SpriteVariant::MiniRobotWaiting,
+            SpriteVariant::MiniRobotStopped,
         ];
         for idx in 0..WORKER_PALETTES.len() as u8 {
             for tone in [
@@ -2010,6 +3120,8 @@ mod tests {
             PaletteKey::Queen,
             PaletteKey::ClaudeLead,
             PaletteKey::Gemini,
+            PaletteKey::Google,
+            PaletteKey::OpenCodeLead,
         ] {
             for v in variants {
                 let id = p.slot_index() * SPRITE_VARIANT_STRIDE + v.slot_index();
@@ -2081,6 +3193,312 @@ mod tests {
                 palette: PaletteKey::ClaudeLead,
             });
             assert_eq!((mini.width, mini.height), (32, 32));
+            assert!(mini.rgba.iter().any(|&b| b != 0));
+        }
+    }
+
+    #[test]
+    fn corner_chibi_claude_octopus_and_google_horned_creature_render_half_block_and_hd() {
+        // 1) Google blue horned chibi creature (active 0/1 + idle, half-block + 80x64 HD RGBA).
+        let g0 = render_google_corner_logo(true, 0);
+        let g1 = render_google_corner_logo(true, 1);
+        let g_idle = render_google_corner_logo(false, 0);
+        assert_ne!(g0, g1, "active Google chibi creature animates");
+        assert_ne!(g0, g_idle, "idle Google chibi creature uses sleeping pose");
+        let g_colors: Vec<Color> = g0
+            .iter()
+            .flat_map(|row| row.iter())
+            .flat_map(|g| [g.fg, g.bg].into_iter().flatten())
+            .collect();
+        assert!(g_colors.contains(&HORN_IVORY), "horns in HORN_IVORY");
+        assert!(
+            g_colors.contains(&GOOGLE_CREATURE_PALETTE.body),
+            "body in Google blue"
+        );
+        assert!(
+            g_idle
+                .iter()
+                .flat_map(|r| r.iter())
+                .all(|g| g.ch != 'z' && g.ch != 'Z'),
+            "idle Google chibi must not bake a duplicate static z"
+        );
+
+        let gh0 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerGoogleWorking0,
+            palette: PaletteKey::Google,
+        });
+        let gh1 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerGoogleWorking1,
+            palette: PaletteKey::Google,
+        });
+        let ghi = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerGoogleIdle,
+            palette: PaletteKey::Google,
+        });
+        assert_eq!((gh0.width, gh0.height), (HD_PIXEL_WIDTH, HD_PIXEL_HEIGHT));
+        assert_ne!(gh0.rgba, gh1.rgba);
+        assert_ne!(gh0.rgba, ghi.rgba);
+        assert_eq!(hd_pixel_at(&gh0, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(hd_pixel_at(&gh0, 4, 0), color_to_rgba(HORN_IVORY, 0xFF));
+        assert_eq!(hd_pixel_at(&gh0, 14, 0), color_to_rgba(HORN_IVORY, 0xFF));
+        assert_eq!(hd_pixel_at(&gh0, 5, 7), EYE_GLINT_RGBA);
+        assert_eq!(hd_pixel_at(&gh0, 4, 9), BLUSH_RGBA);
+        assert_eq!(hd_pixel_at(&ghi, 5, 8), color_to_rgba(EYE_DARK, 0xFF));
+        assert_ne!(hd_pixel_at(&ghi, 5, 7), EYE_GLINT_RGBA);
+
+        // 2) Claude Chibi Octopus C-B (active 0/1 + idle, half-block + 80x64 HD RGBA).
+        let c0 = render_claude_corner_logo(true, 0);
+        let c1 = render_claude_corner_logo(true, 1);
+        let c_idle = render_claude_corner_logo(false, 0);
+        assert_ne!(c0, c1, "awake Claude chibi octopus animates");
+        assert_ne!(c0, c_idle, "idle Claude chibi octopus uses sleeping pose");
+        assert!(
+            c_idle
+                .iter()
+                .flat_map(|r| r.iter())
+                .all(|g| g.ch != 'z' && g.ch != 'Z'),
+            "idle Claude chibi octopus must not bake a duplicate static z"
+        );
+
+        let ch0 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerClaudeWorking0,
+            palette: PaletteKey::ClaudeLead,
+        });
+        let ch1 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerClaudeWorking1,
+            palette: PaletteKey::ClaudeLead,
+        });
+        let chi = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerClaudeIdle,
+            palette: PaletteKey::ClaudeLead,
+        });
+        assert_eq!((ch0.width, ch0.height), (HD_PIXEL_WIDTH, HD_PIXEL_HEIGHT));
+        assert_ne!(ch0.rgba, ch1.rgba);
+        assert_ne!(ch0.rgba, chi.rgba);
+        assert_ne!(ch0.rgba, gh0.rgba);
+        assert_eq!(hd_pixel_at(&ch0, 6, 2), EYE_GLINT_RGBA);
+        assert_eq!(hd_pixel_at(&ch0, 5, 6), EYE_GLINT_RGBA);
+        assert_eq!(hd_pixel_at(&ch0, 4, 8), BLUSH_RGBA);
+        assert_eq!(hd_pixel_at(&chi, 5, 7), color_to_rgba(EYE_DARK, 0xFF));
+        assert_ne!(hd_pixel_at(&chi, 5, 6), EYE_GLINT_RGBA);
+    }
+
+    #[test]
+    fn hd_and_halfblock_monster_sprites_render_horns_animation_z_and_tinted_palettes() {
+        let palette = worker_palette("subagent-monster-1");
+        let m0 = render_monster(
+            MonsterKind::Agent {
+                state: AgentState::Running,
+                tick: 0,
+            },
+            palette,
+        );
+        let m1 = render_monster(
+            MonsterKind::Agent {
+                state: AgentState::Running,
+                tick: 1,
+            },
+            palette,
+        );
+        let m_wait = render_monster(
+            MonsterKind::Agent {
+                state: AgentState::Completed,
+                tick: 0,
+            },
+            palette,
+        );
+        let m_stop = render_monster(
+            MonsterKind::Agent {
+                state: AgentState::Interrupted,
+                tick: 0,
+            },
+            palette,
+        );
+
+        assert_ne!(m0, m1, "awake monster should wave/hop across ticks");
+        // Pointed ears on top row (body-colored, distinct from the Google corner creature's ivory horns)
+        // and cute ivory fang in the mouth row.
+        assert_eq!(m0[0][0].fg, Some(palette.light));
+        assert_eq!(m0[0][4].fg, Some(palette.body));
+        assert_eq!(m0[1][2].fg, Some(HORN_IVORY));
+        assert_ne!(
+            render_monster(
+                MonsterKind::Agent {
+                    state: AgentState::Running,
+                    tick: 0,
+                },
+                GOOGLE_CREATURE_PALETTE,
+            ),
+            render_google_corner_logo(true, 0),
+            "card monster must be visually distinct from the Google corner logo"
+        );
+        assert!(m0.iter().flatten().all(|g| g.ch != 'z'));
+        assert_eq!(m_wait[0][0].ch, 'z');
+        assert_eq!(m_wait[0][0].fg, Some(SLEEP_MUTED));
+        assert!(m_stop.iter().flatten().all(|g| g.ch != 'z'));
+
+        let mini0 = render_mini_monster(
+            MonsterKind::Agent {
+                state: AgentState::Running,
+                tick: 0,
+            },
+            palette,
+        );
+        let mini1 = render_mini_monster(
+            MonsterKind::Agent {
+                state: AgentState::Running,
+                tick: 1,
+            },
+            palette,
+        );
+        assert_ne!(mini0, mini1, "mini monster should animate across ticks");
+        assert_eq!(mini0[0].fg, Some(palette.light));
+        assert_eq!(mini0[1].fg, Some(HORN_IVORY));
+
+        let pk = PaletteKey::for_worker("subagent-monster-1", AgentState::Running);
+        let hd0 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::MonsterAgentWorking0,
+            palette: pk,
+        });
+        let hd1 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::MonsterAgentWorking1,
+            palette: pk,
+        });
+        let hdw = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::MonsterAgentWaiting,
+            palette: pk,
+        });
+        let hds = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::MonsterAgentStopped,
+            palette: pk,
+        });
+        let corner_google = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerGoogleWorking0,
+            palette: PaletteKey::Google,
+        });
+        let root_monster = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::MonsterAgentWorking0,
+            palette: PaletteKey::Google,
+        });
+        assert_eq!((hd0.width, hd0.height), (HD_PIXEL_WIDTH, HD_PIXEL_HEIGHT));
+        assert_ne!(hd0.rgba, hd1.rgba);
+        assert_ne!(
+            root_monster.rgba, corner_google.rgba,
+            "HD card monster must be visually distinct from the Google corner logo"
+        );
+        // Cute ivory fangs at (8, 10) and (11, 10), glossy eye glint at (7, 7), rosy cheeks at (7, 9).
+        assert_eq!(hd_pixel_at(&hd0, 8, 10), color_to_rgba(HORN_IVORY, 0xFF));
+        assert_eq!(hd_pixel_at(&hd0, 11, 10), color_to_rgba(HORN_IVORY, 0xFF));
+        assert_eq!(hd_pixel_at(&hd0, 7, 7), EYE_GLINT_RGBA);
+        assert_eq!(hd_pixel_at(&hd0, 7, 9), BLUSH_RGBA);
+        assert_eq!(hd_pixel_at(&hd0, 9, 7), color_to_rgba(palette.body, 0xFF));
+        assert_eq!(hd_pixel_at(&hdw, 0, 0), color_to_rgba(SLEEP_MUTED, 0xFF));
+        assert_eq!(hd_pixel_at(&hds, 0, 0), [0, 0, 0, 0]);
+
+        for variant in [
+            SpriteVariant::MiniMonsterWorking0,
+            SpriteVariant::MiniMonsterWorking1,
+            SpriteVariant::MiniMonsterWaiting,
+            SpriteVariant::MiniMonsterStopped,
+        ] {
+            let mini = rasterize_sprite_rgba(SpriteKey {
+                variant,
+                palette: pk,
+            });
+            assert_eq!(
+                (mini.width, mini.height),
+                (MINI_PIXEL_SIZE, MINI_PIXEL_SIZE)
+            );
+            assert!(mini.rgba.iter().any(|&b| b != 0));
+        }
+    }
+
+    #[test]
+    fn hd_and_halfblock_opencode_robot_and_terminal_corner_are_distinct_and_animated() {
+        let lead0 = render_robot(
+            RobotKind::Lead {
+                busy: true,
+                tick: 0,
+            },
+            OPENCODE_LEAD_PALETTE,
+        );
+        let lead1 = render_robot(
+            RobotKind::Lead {
+                busy: true,
+                tick: 1,
+            },
+            OPENCODE_LEAD_PALETTE,
+        );
+        let lead_idle = render_robot(
+            RobotKind::Lead {
+                busy: false,
+                tick: 0,
+            },
+            OPENCODE_LEAD_PALETTE,
+        );
+        assert_ne!(lead0, lead1);
+        assert_eq!(lead0[0][1].fg, Some(CROWN_BRIGHT));
+        assert_eq!(lead_idle[0][0].ch, 'z');
+
+        let corner0 = render_opencode_corner_logo(true, 0);
+        let corner1 = render_opencode_corner_logo(true, 1);
+        let corner_idle = render_opencode_corner_logo(false, 0);
+        assert_ne!(corner0, corner1);
+        assert_ne!(corner0, corner_idle);
+        assert!(
+            corner_idle
+                .iter()
+                .flatten()
+                .all(|g| g.ch != 'z' && g.ch != 'Z')
+        );
+
+        let hd_corner = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::CornerOpenCodeWorking0,
+            palette: PaletteKey::OpenCodeLead,
+        });
+        let hd_robot = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::RobotAgentWorking0,
+            palette: PaletteKey::OpenCodeLead,
+        });
+        let hd_robot1 = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::RobotAgentWorking1,
+            palette: PaletteKey::OpenCodeLead,
+        });
+        let hd_lead = rasterize_sprite_rgba(SpriteKey {
+            variant: SpriteVariant::RobotLeadWorking0,
+            palette: PaletteKey::OpenCodeLead,
+        });
+        assert_eq!(
+            (hd_corner.width, hd_corner.height),
+            (HD_PIXEL_WIDTH, HD_PIXEL_HEIGHT)
+        );
+        assert_eq!(
+            (hd_robot.width, hd_robot.height),
+            (HD_PIXEL_WIDTH, HD_PIXEL_HEIGHT)
+        );
+        assert_ne!(
+            hd_corner.rgba, hd_robot.rgba,
+            "OpenCode corner terminal badge must be visually distinct from Robot mascot"
+        );
+        assert_ne!(hd_robot.rgba, hd_robot1.rgba);
+        assert_ne!(hd_robot.rgba, hd_lead.rgba);
+        assert_eq!(hd_pixel_at(&hd_lead, 10, 2), CROWN_RUBY_RGBA);
+
+        for variant in [
+            SpriteVariant::MiniRobotLead,
+            SpriteVariant::MiniRobotWorking0,
+            SpriteVariant::MiniRobotWorking1,
+            SpriteVariant::MiniRobotWaiting,
+            SpriteVariant::MiniRobotStopped,
+        ] {
+            let mini = rasterize_sprite_rgba(SpriteKey {
+                variant,
+                palette: PaletteKey::OpenCodeLead,
+            });
+            assert_eq!(
+                (mini.width, mini.height),
+                (MINI_PIXEL_SIZE, MINI_PIXEL_SIZE)
+            );
             assert!(mini.rgba.iter().any(|&b| b != 0));
         }
     }

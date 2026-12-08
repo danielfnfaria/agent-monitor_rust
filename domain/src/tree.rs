@@ -11,6 +11,98 @@ use crate::state::state;
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Grace window when comparing an agent's disk mtime against a parent-transcript
+/// `SubagentEnd` timestamp. Absorbs sub-second/filesystem flush rounding while
+/// letting a resumed subagent (Pitfall #2) return to `Running` as soon as its
+/// transcript/meta is modified after the previous completion.
+pub const RESOLUTION_TOLERANCE: TimeDelta = TimeDelta::seconds(2);
+
+/// Resolution observed in a parent transcript when a subagent finishes or stops.
+///
+/// Claude Code does not write `finished: true` to `agent-<id>.meta.json`; the
+/// completion signal lives in the parent transcript (`tool_result` with
+/// `toolUseResult.agentId` or `<task-notification>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentResolution {
+    /// Transcript where the resolution appeared (used by `discard_origin`).
+    pub origin: Origin,
+    pub timestamp: DateTime<Utc>,
+    pub interrupted: bool,
+}
+
+/// Parent-transcript subagent resolutions indexed by `ToolUseId` and `AgentId`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resolutions {
+    by_tool_use: HashMap<ToolUseId, SubagentResolution>,
+    by_agent: HashMap<AgentId, SubagentResolution>,
+}
+
+impl Resolutions {
+    pub fn record(
+        &mut self,
+        origin: Origin,
+        timestamp: DateTime<Utc>,
+        tool_use: Option<&ToolUseId>,
+        agent: Option<&AgentId>,
+        interrupted: bool,
+    ) {
+        let entry = SubagentResolution {
+            origin,
+            timestamp,
+            interrupted,
+        };
+        if let Some(id) = tool_use {
+            Self::upsert(&mut self.by_tool_use, id, entry.clone());
+        }
+        if let Some(id) = agent {
+            Self::upsert(&mut self.by_agent, id, entry);
+        }
+    }
+
+    fn upsert<K: Eq + std::hash::Hash + Clone>(
+        map: &mut HashMap<K, SubagentResolution>,
+        key: &K,
+        candidate: SubagentResolution,
+    ) {
+        let replace = map.get(key).is_none_or(|existing| {
+            candidate.timestamp > existing.timestamp
+                || (candidate.timestamp == existing.timestamp
+                    && (candidate.interrupted || !existing.interrupted))
+        });
+        if replace {
+            map.insert(key.clone(), candidate);
+        }
+    }
+
+    pub fn discard_origin(&mut self, origin: &Origin) {
+        self.by_tool_use.retain(|_, r| &r.origin != origin);
+        self.by_agent.retain(|_, r| &r.origin != origin);
+    }
+
+    pub fn for_node(&self, node: &AgentNode) -> Option<&SubagentResolution> {
+        let by_agent = self.by_agent.get(&node.id);
+        let by_tool = node
+            .meta
+            .as_ref()
+            .and_then(|m| m.tool_use_id.as_ref())
+            .and_then(|id| self.by_tool_use.get(id));
+        match (by_agent, by_tool) {
+            (Some(a), Some(b)) => {
+                if a.timestamp > b.timestamp
+                    || (a.timestamp == b.timestamp && a.interrupted && !b.interrupted)
+                {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+}
+
 /// What the transcript says about the call that created a subagent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
@@ -108,6 +200,26 @@ impl Tree {
         now: DateTime<Utc>,
         interval: TimeDelta,
     ) -> Tree {
+        Self::build_with_resolutions(
+            nodes,
+            calls,
+            &Resolutions::default(),
+            &HashMap::new(),
+            activity,
+            now,
+            interval,
+        )
+    }
+
+    pub fn build_with_resolutions(
+        nodes: &[AgentNode],
+        calls: &HashMap<ToolUseId, Call>,
+        resolutions: &Resolutions,
+        agent_models: &HashMap<AgentId, String>,
+        activity: &HashMap<AgentId, u64>,
+        now: DateTime<Utc>,
+        interval: TimeDelta,
+    ) -> Tree {
         let known: HashSet<&AgentId> = nodes.iter().map(|n| &n.id).collect();
         let mut agents = BTreeMap::new();
         for node in nodes {
@@ -116,20 +228,24 @@ impl Tree {
                 .and_then(|m| m.tool_use_id.as_ref())
                 .and_then(|t| calls.get(t));
             let (parent, assumed_parent) = resolve_parent(node, call, &known);
+            let resolved_state = resolve_state(node, resolutions.for_node(node), now, interval);
+            let model = resolve_agent_model(
+                meta.and_then(|m| m.model.as_deref()),
+                agent_models.get(&node.id).map(String::as_str),
+                call.and_then(|c| c.model.as_deref()),
+            );
             agents.insert(
                 node.id.clone(),
                 AgentView {
                     id: node.id.clone(),
-                    state: state(node, now, interval),
+                    state: resolved_state,
                     kind: meta
                         .and_then(|m| m.kind.clone())
                         .or_else(|| call.and_then(|c| c.kind.clone())),
                     description: meta
                         .and_then(|m| m.description.clone())
                         .or_else(|| call.and_then(|c| c.description.clone())),
-                    model: meta
-                        .and_then(|m| m.model.clone())
-                        .or_else(|| call.and_then(|c| c.model.clone())),
+                    model,
                     depth: 0,
                     parent,
                     assumed_parent,
@@ -298,6 +414,82 @@ impl Tree {
     pub fn is_path(&self, id: &AgentId) -> bool {
         self.closed_ancestors_on_path().contains(id)
     }
+}
+
+/// Bare spawn aliases (e.g. Claude Code `Agent(model: "opus")`) carry only the
+/// family name, not the resolved API version.
+fn is_model_alias(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_lowercase().as_str(),
+        "opus" | "sonnet" | "haiku" | "inherit" | "default"
+    )
+}
+
+/// Resolves an agent's model preferring concrete resolved identifiers over bare
+/// spawn aliases:
+/// 1. Concrete (non-alias) `meta.model` (preserves Antigravity `SwarmModelSwitch`
+///    and concrete `meta.json` models)
+/// 2. Model observed directly in the subagent's own transcript (`agent-<id>.jsonl`)
+/// 3. Alias `meta.model` (before the subagent emits its first assistant turn)
+/// 4. Creation `call.model` (`Agent` tool input)
+fn clean_model(m: Option<&str>) -> Option<&str> {
+    m.map(str::trim)
+        .filter(|s| !(s.is_empty() || s.starts_with('<') && s.ends_with('>')))
+}
+
+fn resolve_agent_model(
+    meta_model: Option<&str>,
+    observed_model: Option<&str>,
+    call_model: Option<&str>,
+) -> Option<String> {
+    let meta = clean_model(meta_model);
+    let observed = clean_model(observed_model);
+    let call = clean_model(call_model);
+    if let Some(m) = meta.filter(|m| !is_model_alias(m)) {
+        return Some(m.to_owned());
+    }
+    if let Some(m) = observed {
+        return Some(m.to_owned());
+    }
+    meta.or(call).map(str::to_owned)
+}
+
+/// Agent state combining disk observations (`meta` flags and file mtimes) with
+/// any parent-transcript resolution (`SubagentEnd`).
+///
+/// Precedence:
+/// 1. `meta.stopped_by_user == Some(true)` => `Interrupted`
+/// 2. `meta.finished == Some(true)` => `Completed`
+/// 3. Parent-transcript `SubagentResolution`, unless disk activity (`max(transcript_mtime, meta_mtime)`)
+///    is newer than `resolution.timestamp + RESOLUTION_TOLERANCE` (Pitfall #2: resumed agent
+///    returns to `Running`).
+/// 4. Fallback to [`crate::state::state`] (mtime hot => `Running`, cold/missing => `Unknown`).
+fn resolve_state(
+    node: &AgentNode,
+    resolution: Option<&SubagentResolution>,
+    now: DateTime<Utc>,
+    interval: TimeDelta,
+) -> AgentState {
+    let meta = node.meta.as_ref();
+    if meta.and_then(|m| m.stopped_by_user) == Some(true) {
+        return AgentState::Interrupted;
+    }
+    if meta.and_then(|m| m.finished) == Some(true) {
+        return AgentState::Completed;
+    }
+    if let Some(res) = resolution {
+        let last_life = node.transcript_mtime.max(node.meta_mtime);
+        let superseded_by_resume =
+            last_life.is_some_and(|life| life > res.timestamp + RESOLUTION_TOLERANCE);
+        if !superseded_by_resume {
+            return if res.interrupted {
+                AgentState::Interrupted
+            } else {
+                AgentState::Completed
+            };
+        }
+    }
+    state(node, now, interval)
 }
 
 /// Parent from the meta; otherwise, from the correlation with the call; otherwise, assumed.

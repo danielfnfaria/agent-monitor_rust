@@ -75,6 +75,9 @@ impl Geometry {
     pub fn from_frame(q: &Frame) -> Option<Self> {
         let graph = q.blocks.iter().find(|b| b.region == Region::Graph)?;
         let log = q.blocks.iter().find(|b| b.region == Region::Log)?;
+        if log.area.height == 0 {
+            return None;
+        }
         Some(Self {
             graph_y: graph.area.y,
             graph_h: graph.area.height,
@@ -115,6 +118,12 @@ impl Divider {
 
     pub fn dragging(&self) -> bool {
         self.dragging
+    }
+
+    /// Cancels an in-progress mouse drag without changing the chosen height
+    /// (e.g. when entering boxes-only mode while holding the mouse button).
+    pub fn cancel_drag(&mut self) {
+        self.dragging = false;
     }
 
     /// Effective heights for the space of the moment; `None` = never touched, the layout's
@@ -296,5 +305,20 @@ mod tests {
         assert!(!d.move_by(-1, geo(30, 2), L), "already at the minimum");
         assert!(d.move_by(100, geo(30, 2), L));
         assert_eq!(d.chosen(), Some(25));
+    }
+
+    #[test]
+    fn cancel_drag_clears_dragging_without_losing_chosen_height() {
+        let g = geo(30, 10);
+        let mut d = Divider::default();
+        d.gesture(Gesture::Pressed, g.divider_y(), g, L);
+        assert!(d.dragging());
+        assert!(d.gesture(Gesture::Dragged, g.graph_y + 8, g, L));
+        assert_eq!(d.chosen(), Some(8));
+        d.cancel_drag();
+        assert!(!d.dragging());
+        assert_eq!(d.chosen(), Some(8));
+        assert!(!d.gesture(Gesture::Dragged, g.graph_y + 4, g, L));
+        assert_eq!(d.chosen(), Some(8));
     }
 }

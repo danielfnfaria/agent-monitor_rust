@@ -43,10 +43,22 @@ transcript format.
 itself. `--headless` prints the observed state as text, without a TUI — useful for checking
 what the panel reads without looking at it.
 
+By default, `agent-monitor` opens in **boxes-only** mode with the session name embedded on the
+top-left of the outer border (reading `/rename` titles read-only from Claude Code `custom-title`
+or Antigravity `annotations/<id>.pbtxt`, falling back to swarm title, session id, or project
+directory), the provider pixel-art mascot in the top-left inner corner below `╭` (Chibi blue
+horned creature for Antigravity/Gemini, Chibi Octopus for Claude, with an animated 2 Hz `z..`
+indicator beside it when the entire session is idle), and the boxes vertically centered. Press `b` at any time to
+restore the full view (title bar, legend, event log, and status bar), or `l` to hide/show the
+session name on the top border. Defaults can be overridden under `[view]` in `config.toml`.
+
 | Key | What it does |
 | --- | --- |
 | `q`, `Esc`, `Ctrl+C` | quit |
 | `p` | pause or resume log scrolling |
+| `b` | toggle boxes-only view (default on; hide bars, center vertically) |
+| `l` | toggle session name on the top border in boxes-only view (default on) |
+| `a`, `s`, `d` | align boxes left, center, or right |
 | `?` | show or hide the help |
 | `[` `]` | move the graph/log divider by 1 line |
 | `{` `}` | move the divider by 5 lines |
@@ -112,12 +124,19 @@ They come from the specs:
   Token usage repeats across lines sharing a `message.id`; summing it inflated the count by
   2.5×.
 
-## Theme
+## Configuration & Theme
 
 With no configuration the panel inherits the terminal's foreground and background, with one
 exception: the title and status bars get their own background, an ANSI named colour, so they
-stay readable on light and dark terminals alike. To override, write
-`<config dir>/agent-monitor/config.toml` (`$XDG_CONFIG_HOME` when set, else `~/.config`).
+stay readable on light and dark terminals alike. To override theme, frame rate, or initial view
+settings, write `<config dir>/agent-monitor/config.toml` (`$XDG_CONFIG_HOME` when set, else `~/.config`):
+
+```toml
+[view]
+boxes_only = true      # false to start with title bar, legend, log, and status bar
+align = "left"         # "left" | "center" | "right"
+border_info = true     # false to hide the session name on the top border
+```
 
 ## Where to look
 

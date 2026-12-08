@@ -95,6 +95,8 @@ pub struct Theme {
     pub bar_claude: Color,
     /// Title bar background when observing an Antigravity / Gemini session (named ANSI by default).
     pub bar_antigravity: Color,
+    /// Title bar background when observing an OpenCode session (named ANSI by default).
+    pub bar_opencode: Color,
     /// Foreground of the text over the bar (light, never `Reset`).
     pub bar_text: Color,
 }
@@ -112,6 +114,7 @@ impl Theme {
         match platform {
             Some(SessionPlatform::ClaudeCode) => (self.bar_claude, fg_for_colored),
             Some(SessionPlatform::Antigravity) => (self.bar_antigravity, fg_for_colored),
+            Some(SessionPlatform::OpenCode) => (self.bar_opencode, fg_for_colored),
             None => (self.bar_background, self.bar_text),
         }
     }
@@ -167,6 +170,7 @@ impl Default for Theme {
             bar_background: Color::Black,
             bar_claude: Color::Magenta,
             bar_antigravity: Color::Blue,
+            bar_opencode: Color::Green,
             bar_text: Color::Gray,
         }
     }

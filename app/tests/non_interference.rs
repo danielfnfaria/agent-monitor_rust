@@ -480,6 +480,7 @@ fn non_interference_tui_loop_on_test_backend_leaves_the_copy_intact() {
             frame_rate: 4,
             theme: Theme::default(),
             config_warnings: Vec::new(),
+            initial_view: app::tui::layout::View::default(),
         },
     )
     .expect("loop without error");

@@ -8,14 +8,17 @@ use super::console::Console;
 use super::cpu_meter::indicator_text;
 use super::divider::{self, LIMITS};
 use super::frame::{
-    Band, Block, Frame, Highlight, LineBuilder, Rectangle, Region, Segment, abbreviate,
-    fixed_width, width,
+    abbreviate, fixed_width, graphemes_with_width, width, Band, Block, CornerLogo, Frame,
+    Highlight, LineBuilder, OutlineText, Rectangle, Region, Segment,
 };
-use super::graph::{Graph, Stage, sanitize};
+use super::graph::{sanitize, Graph, Stage};
 use super::keys::SHORTCUTS;
 use super::swarm_art::{
-    CLAUDE_LEAD_PALETTE, MascotKind, QUEEN_PALETTE, SLEEP_MUTED, STOPPED_COLOR, WORKING_GREEN,
-    active_mascot, is_swarm_worker, octopus_palette, worker_label, worker_palette,
+    active_mascot, is_swarm_worker, monster_palette, octopus_palette, render_claude_corner_logo,
+    render_google_corner_logo, render_opencode_corner_logo, robot_palette, worker_label,
+    worker_palette, MascotKind, PaletteKey, PixelCell, SpriteKey, SpritePlacement, SpriteVariant,
+    CLAUDE_LEAD_PALETTE, GOOGLE_CREATURE_PALETTE, OPENCODE_LEAD_PALETTE, QUEEN_PALETTE,
+    SLEEP_MUTED, SPRITE_HEIGHT, SPRITE_WIDTH, STOPPED_COLOR, WORKING_GREEN,
 };
 use super::theme::{self, Family, Role, Theme};
 use crate::observer::Observer;
@@ -44,6 +47,41 @@ pub struct LogAnchor {
     pub seq: u64,
 }
 
+/// Horizontal alignment of the graph boxes inside the available width (`a`, `s`, `d`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HorizontalAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl HorizontalAlign {
+    /// Parses a configuration string (`"left"`, `"center"`, `"right"`, case-insensitive).
+    pub fn from_name(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "center" => Some(Self::Center),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    /// Horizontal offset `dx` in cells for `content` width inside `available` width.
+    /// Returns `0` when `content == 0` or `content >= available`.
+    pub fn offset(self, available: u16, content: u16) -> u16 {
+        if content == 0 {
+            return 0;
+        }
+        let spare = available.saturating_sub(content);
+        match self {
+            Self::Left => 0,
+            Self::Center => spare / 2,
+            Self::Right => spare,
+        }
+    }
+}
+
 /// View state the user controls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct View {
@@ -51,6 +89,17 @@ pub struct View {
     /// Only valid with scrolling paused; `None` while paused = the log was empty.
     pub log_anchor: Option<LogAnchor>,
     pub help: bool,
+    /// Boxes-only mode (`b`): hides the top bar (title + legend) and bottom
+    /// sections (log + footer), leaving only the graph boxes centered vertically.
+    pub boxes_only: bool,
+    /// Horizontal alignment of the graph boxes (`a` = left, `s` = center, `d` = right).
+    pub align: HorizontalAlign,
+    /// Corner metadata on the outer panel border (`l`), shown when the title bar is hidden.
+    pub border_info: bool,
+    /// Hide the top title bar and bottom status bar in log mode (`boxes_only == false`).
+    /// Enabled by default via [`super::config::ViewConfig`] (`bars = false`); the transient
+    /// `/` command console still opens on 1 line while active.
+    pub hide_bars: bool,
 }
 
 impl View {
@@ -77,6 +126,9 @@ impl View {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MainSession {
     pub id: Option<String>,
+    /// Real session or swarm title recorded in the transcript
+    /// (`/rename` > `custom-title`/`agent-name` > `ai-title`/`swarm title`).
+    pub title: Option<String>,
     pub directory: Option<String>,
     pub git_branch: Option<String>,
     /// Tool version; only shows up when the transcript records it.
@@ -193,6 +245,7 @@ impl Snapshot {
         Self {
             session: MainSession {
                 id: state.session().map(|s| s.as_str().to_owned()),
+                title: observer.session_title().map(str::to_owned),
                 directory: state.directory().map(str::to_owned),
                 git_branch: state.git_branch().map(str::to_owned),
                 version: state.version().map(str::to_owned),
@@ -250,19 +303,32 @@ pub fn indicator(tick: u64, busy: bool) -> char {
 /// nothing looks like a known model without being one. The state keeps the full name.
 pub fn abbreviate_model(name: &str) -> String {
     let short_num = |p: &str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
-    if let Some(rest) = name.strip_prefix("claude-") {
-        let mut parts = rest.split('-');
+    // Strip optional provider prefix (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5.6-sol`,
+    // `google/gemini-2.5-pro`, `deepseek/deepseek-v4.1-flash`).
+    let unprefixed = match name.rsplit_once('/') {
+        Some((prov, rest)) if !prov.is_empty() && !rest.is_empty() => rest,
+        _ => name,
+    };
+    if let Some(rest) = unprefixed.strip_prefix("claude-") {
+        let (core, bracket_suffix) = match rest.find('[') {
+            Some(idx) if rest.ends_with(']') => (&rest[..idx], &rest[idx..]),
+            _ => (rest, ""),
+        };
+        let mut parts = core.split('-');
         let family = parts.next().unwrap_or("");
         let version: Vec<&str> = parts.collect();
-        if ["opus", "sonnet", "haiku"].contains(&family)
-            && (1..=2).contains(&version.len())
-            && version.iter().all(|p| short_num(p))
-        {
-            return format!("{family}-{}", version.join("."));
+        let valid_version = if version.len() == 1 && version[0].contains('.') {
+            let dot_parts: Vec<&str> = version[0].split('.').collect();
+            (1..=2).contains(&dot_parts.len()) && dot_parts.iter().all(|p| short_num(p))
+        } else {
+            (1..=2).contains(&version.len()) && version.iter().all(|p| short_num(p))
+        };
+        if ["opus", "sonnet", "haiku"].contains(&family) && valid_version {
+            return format!("{family}-{}{bracket_suffix}", version.join("."));
         }
-        return name.to_owned();
+        return unprefixed.to_owned();
     }
-    if let Some(rest) = name.strip_prefix("gemini-") {
+    if let Some(rest) = unprefixed.strip_prefix("gemini-") {
         if let Some((ver, after_ver)) = rest.split_once('-') {
             let valid_ver = ver.split('.').count() <= 2 && ver.split('.').all(short_num);
             if valid_ver {
@@ -282,7 +348,33 @@ pub fn abbreviate_model(name: &str) -> String {
             }
         }
     }
-    name.to_owned()
+    // DeepSeek: preserve version + tier cleanly (`deepseek-v4.1-flash` -> `ds-v4.1-flash`,
+    // `deepseek-v4-pro` -> `ds-v4-pro`, `deepseek-chat-v3.2` -> `ds-v3.2`, `deepseek-r1` -> `ds-r1`).
+    if let Some(rest) = unprefixed.strip_prefix("deepseek-") {
+        let cleaned = rest.strip_prefix("chat-").unwrap_or(rest);
+        if !cleaned.is_empty() {
+            return format!("ds-{cleaned}");
+        }
+    }
+    // GPT: keep version + variant, stripping only trailing effort suffixes (`-xhigh`, `-high`, `-medium`, `-low`).
+    if unprefixed.starts_with("gpt-") {
+        let mut trimmed = unprefixed;
+        for suffix in ["-xhigh", "-high", "-medium", "-low"] {
+            if let Some(stripped) = trimmed.strip_suffix(suffix) {
+                trimmed = stripped;
+                break;
+            }
+        }
+        return trimmed.to_owned();
+    }
+    // Qwen: preserve version and tier (`qwen3.8-max`, `qwen-2.5-coder-32b`), stripping verbose `-instruct`.
+    if unprefixed.starts_with("qwen") {
+        return unprefixed
+            .strip_suffix("-instruct")
+            .unwrap_or(unprefixed)
+            .to_owned();
+    }
+    unprefixed.to_owned()
 }
 
 /// Family name in the legend (text equivalent to the color, finding 16).
@@ -342,10 +434,14 @@ fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
             }
             return l.up_to_with_segments(cols);
         }
-        Some(MascotKind::Octopus) => {
+        Some(MascotKind::Octopus | MascotKind::Robot) => {
             let c = i.counts;
+            let (lead_text, lead_color) = match active_mascot(i) {
+                Some(MascotKind::Robot) => ("♛ opencode", OPENCODE_LEAD_PALETTE.accent),
+                _ => ("♛ claude", CLAUDE_LEAD_PALETTE.body),
+            };
             let mut l = LineBuilder::new();
-            l.fixed_colored("♛ claude", Role::Session, CLAUDE_LEAD_PALETTE.body)
+            l.fixed_colored(lead_text, Role::Session, lead_color)
                 .fixed("   ")
                 .fixed_colored(
                     &format!("● {} working", c.running),
@@ -367,6 +463,13 @@ fn legend_line(i: &Snapshot, cols: usize) -> (String, Vec<Segment>) {
                     &format!("× {} stopped", c.interrupted),
                     Role::Error,
                     STOPPED_COLOR,
+                );
+            }
+            if c.unknown > 0 {
+                l.fixed("   ").fixed_colored(
+                    &format!("? {} unknown", c.unknown),
+                    Role::Dim,
+                    SLEEP_MUTED,
                 );
             }
             return l.up_to_with_segments(cols);
@@ -416,6 +519,7 @@ fn platform_logo(platform: Option<SessionPlatform>) -> Option<&'static str> {
     match platform {
         Some(SessionPlatform::ClaudeCode) => Some("✻ Claude"),
         Some(SessionPlatform::Antigravity) => Some("✦ Gemini"),
+        Some(SessionPlatform::OpenCode) => Some("◈ OpenCode"),
         None => None,
     }
 }
@@ -434,6 +538,8 @@ fn title_line(i: &Snapshot, cols: usize) -> (String, usize) {
     let source_badge: Option<String> = match (s.platform, s.version.as_deref()) {
         (Some(SessionPlatform::Antigravity), Some(v)) => Some(format!("Antigravity {v}")),
         (Some(SessionPlatform::Antigravity), None) => Some("Antigravity".to_owned()),
+        (Some(SessionPlatform::OpenCode), Some(v)) => Some(format!("OpenCode {v}")),
+        (Some(SessionPlatform::OpenCode), None) => Some("OpenCode".to_owned()),
         (_, Some(v)) => Some(format!("Claude Code {v}")),
         (_, None) => None,
     };
@@ -503,7 +609,7 @@ fn cut_from_left(text: &str, max: usize) -> String {
     }
     let mut end: Vec<&str> = Vec::new();
     let mut used = 1; // the ellipsis
-    // Per grapheme: cutting per char splits the cluster (ZWJ emoji, skin tone).
+                      // Per grapheme: cutting per char splits the cluster (ZWJ emoji, skin tone).
     for c in text.graphemes(true).rev() {
         let l = fixed_width(c);
         if used + l > max {
@@ -603,9 +709,20 @@ fn actor(
 ) -> (String, Family, Option<Color>) {
     match origin {
         Origin::Main => {
-            let (label, color) = match mascot {
-                Some(MascotKind::Bee) => ("coordinator", Some(QUEEN_PALETTE.accent)),
-                Some(MascotKind::Octopus) | None => (MAIN_ACTOR, None),
+            let (label, color) = match (mascot, i.session.platform) {
+                (Some(MascotKind::Bee), _) => ("coordinator", Some(QUEEN_PALETTE.accent)),
+                (Some(MascotKind::Octopus), _) => (MAIN_ACTOR, Some(CLAUDE_LEAD_PALETTE.accent)),
+                (Some(MascotKind::Robot), _) => (MAIN_ACTOR, Some(OPENCODE_LEAD_PALETTE.accent)),
+                (None, Some(SessionPlatform::Antigravity)) => {
+                    (MAIN_ACTOR, Some(GOOGLE_CREATURE_PALETTE.accent))
+                }
+                (None, Some(SessionPlatform::ClaudeCode)) => {
+                    (MAIN_ACTOR, Some(CLAUDE_LEAD_PALETTE.accent))
+                }
+                (None, Some(SessionPlatform::OpenCode)) => {
+                    (MAIN_ACTOR, Some(OPENCODE_LEAD_PALETTE.accent))
+                }
+                (None, None) => (MAIN_ACTOR, None),
             };
             (
                 label.to_owned(),
@@ -615,11 +732,15 @@ fn actor(
         }
         Origin::Subagent(id) => match i.tree.agent(id) {
             Some(a) => {
-                let color = match mascot {
-                    Some(MascotKind::Bee) if is_swarm_worker(a) => {
+                let color = match (mascot, i.session.platform) {
+                    (Some(MascotKind::Bee), _) if is_swarm_worker(a) => {
                         Some(worker_palette(&worker_label(a)).accent)
                     }
-                    Some(MascotKind::Octopus) => Some(octopus_palette(a).accent),
+                    (Some(MascotKind::Bee), _) => Some(monster_palette(a).accent),
+                    (Some(MascotKind::Octopus), _) => Some(octopus_palette(a).accent),
+                    (Some(MascotKind::Robot), _) => Some(robot_palette(a).accent),
+                    (None, Some(SessionPlatform::Antigravity)) => Some(monster_palette(a).accent),
+                    (None, Some(SessionPlatform::OpenCode)) => Some(robot_palette(a).accent),
                     _ => None,
                 };
                 (
@@ -950,17 +1071,18 @@ pub fn layout_with_stage(i: &Snapshot, width: u16, height: u16, stage: Option<St
     // each side between it and the content (four columns in all): the whole layout, the degradation
     // positioner included, runs in the inner space that is left, so each candidate
     // stage is positioned already without them (no estimates). Then the whole frame
-    // steps back one cell inside the outline.
+    // steps back inside the outline.
     let mut q = inner_layout(i, width - 4, height - 2, stage);
     q.shift(2, 1);
     q.width = width;
     q.height = height;
-    q.outline = Some(Rectangle {
+    let outline_rect = Rectangle {
         x: 0,
         y: 0,
         width,
         height,
-    });
+    };
+    q.outline = Some(outline_rect);
     let border = |x, y, l| Highlight {
         x,
         y,
@@ -969,13 +1091,325 @@ pub fn layout_with_stage(i: &Snapshot, width: u16, height: u16, stage: Option<St
         color: i.color(Role::Border),
         bold: false,
     };
+    let bottom_y = height - 1;
     q.highlights.push(border(0, 0, width));
-    q.highlights.push(border(0, height - 1, width));
-    for y in 1..height - 1 {
+    q.highlights.push(border(0, bottom_y, width));
+    for y in 1..bottom_y {
         q.highlights.push(border(0, y, 1));
         q.highlights.push(border(width - 1, y, 1));
     }
+    if i.view.border_info && (i.view.boxes_only || i.view.hide_bars) {
+        populate_outline_info(i, width, 0, &mut q);
+    }
+    if i.view.boxes_only {
+        q.corner_logo = build_corner_logo(i, outline_rect, &q);
+    }
     q
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderBrand {
+    Claude,
+    Gemini,
+    OpenCode,
+}
+
+fn detect_provider_fields(
+    platform: Option<SessionPlatform>,
+    model: Option<&str>,
+) -> Option<ProviderBrand> {
+    match platform {
+        Some(SessionPlatform::ClaudeCode) => return Some(ProviderBrand::Claude),
+        Some(SessionPlatform::Antigravity) => return Some(ProviderBrand::Gemini),
+        Some(SessionPlatform::OpenCode) => return Some(ProviderBrand::OpenCode),
+        None => {}
+    }
+    let model = model?.trim().to_ascii_lowercase();
+    if model.starts_with("claude") {
+        Some(ProviderBrand::Claude)
+    } else if model.starts_with("gemini") {
+        Some(ProviderBrand::Gemini)
+    } else {
+        None
+    }
+}
+
+fn detect_provider(session: &MainSession) -> Option<ProviderBrand> {
+    detect_provider_fields(session.platform, session.model.as_deref())
+}
+
+/// Whether the observed session maps to a known corner provider logo (Claude or Google/Antigravity).
+pub fn has_provider_brand(platform: Option<SessionPlatform>, model: Option<&str>) -> bool {
+    detect_provider_fields(platform, model).is_some()
+}
+
+fn directory_basename(session: &MainSession) -> Option<String> {
+    session
+        .directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            std::path::Path::new(d)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(d)
+        })
+        .map(|d| sanitize(d).trim().to_owned())
+        .filter(|d| !d.is_empty())
+}
+
+/// Session display name embedded on the top-left of the outer border in `boxes_only` mode.
+///
+/// Priority: (1) explicit `/rename` title > automatic title (`ai-title` / `swarm title`),
+/// (2) `session.directory` basename, (3) `session.id`.
+fn session_display_name(s: &MainSession) -> Option<String> {
+    if let Some(title) = s
+        .title
+        .as_deref()
+        .map(|t| sanitize(t).trim().to_owned())
+        .filter(|t| !t.is_empty())
+    {
+        return Some(title);
+    }
+    if let Some(dir) = directory_basename(s) {
+        return Some(dir);
+    }
+    s.id.as_deref()
+        .map(|id| sanitize(id).trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
+fn rects_overlap(a: Rectangle, b: Rectangle) -> bool {
+    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+        return false;
+    }
+    a.x < b.x.saturating_add(b.width)
+        && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height)
+        && b.y < a.y.saturating_add(a.height)
+}
+
+fn point_in_rect(x: u16, y: u16, r: Rectangle) -> bool {
+    x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
+}
+
+/// Fixed-width idle liveness frames (3 cells each) rendered beside the corner logo
+/// when the entire session is idle, avoiding horizontal jitter.
+const IDLE_Z_FRAMES: [&str; 3] = ["z  ", "z. ", "z.."];
+/// Cells reserved to the right of the corner logo sprite for `" " + "z.."` (4 cells).
+const IDLE_Z_SLOT_WIDTH: u16 = 4;
+
+/// Builds the pixel-art provider logo inside the top-left corner of `outline`
+/// (just below `╭`) in `boxes_only` mode, omitting it gracefully on any collision
+/// with the graph boxes, connectors, sprites, or modal overlays.
+///
+/// The anti-collision guard covers the 5x2 logo sprite plus the `" z.."` idle
+/// indicator slot and 1 extra cell of horizontal breathing room.
+fn build_corner_logo(i: &Snapshot, outline: Rectangle, q: &Frame) -> Option<CornerLogo> {
+    let provider = detect_provider(&i.session)?;
+    let logo_x = outline.x.saturating_add(2);
+    let logo_y = outline.y.saturating_add(1);
+    let logo_w = SPRITE_WIDTH as u16;
+    let logo_h = SPRITE_HEIGHT as u16;
+    let total_w = logo_w.saturating_add(IDLE_Z_SLOT_WIDTH);
+
+    // Logo + `" z.."` slot must fit strictly inside the outline's inner area.
+    if logo_x.saturating_add(total_w) > outline.x.saturating_add(outline.width).saturating_sub(2)
+        || logo_y.saturating_add(logo_h)
+            > outline.y.saturating_add(outline.height).saturating_sub(1)
+    {
+        return None;
+    }
+
+    // Reserve logo + `" z.."` + 1 cell of horizontal breathing room so neither the
+    // sprite nor the idle indicator ever collides with a box, connector, or overlay.
+    let guard = Rectangle {
+        x: logo_x,
+        y: logo_y,
+        width: total_w.saturating_add(1),
+        height: logo_h,
+    };
+
+    if q.graph.root.is_some_and(|r| rects_overlap(guard, r)) {
+        return None;
+    }
+    for n in &q.graph.nodes {
+        if rects_overlap(guard, n.area) || point_in_rect(n.arrow.0, n.arrow.1, guard) {
+            return None;
+        }
+    }
+    for p in &q.graph.pixel_cells {
+        if point_in_rect(p.x, p.y, guard) {
+            return None;
+        }
+    }
+    for sp in &q.graph.sprite_placements {
+        let r = Rectangle {
+            x: sp.col,
+            y: sp.row,
+            width: sp.cols,
+            height: sp.rows,
+        };
+        if rects_overlap(guard, r) {
+            return None;
+        }
+    }
+    for blk in &q.blocks {
+        if blk.area.height == 0 || !rects_overlap(guard, blk.area) {
+            continue;
+        }
+        if blk.region != Region::Graph {
+            return None;
+        }
+        for (k, line) in blk.lines.iter().enumerate() {
+            let y = blk.area.y.saturating_add(k as u16);
+            if y < guard.y || y >= guard.y.saturating_add(guard.height) {
+                continue;
+            }
+            let mut x = blk.area.x;
+            for (g, w) in graphemes_with_width(line) {
+                if w == 0 {
+                    continue;
+                }
+                let cell_rect = Rectangle {
+                    x,
+                    y,
+                    width: w as u16,
+                    height: 1,
+                };
+                if !g.trim().is_empty() && rects_overlap(guard, cell_rect) {
+                    return None;
+                }
+                x = x.saturating_add(w as u16);
+                if x >= guard.x.saturating_add(guard.width) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let busy = i.session.busy || i.counts.running > 0;
+    let (grid, variant, palette) = match provider {
+        ProviderBrand::Gemini => {
+            let v = if !busy {
+                SpriteVariant::CornerGoogleIdle
+            } else if i.tick % 2 == 0 {
+                SpriteVariant::CornerGoogleWorking0
+            } else {
+                SpriteVariant::CornerGoogleWorking1
+            };
+            (
+                render_google_corner_logo(busy, i.tick),
+                v,
+                PaletteKey::Google,
+            )
+        }
+        ProviderBrand::Claude => {
+            let v = if !busy {
+                SpriteVariant::CornerClaudeIdle
+            } else if i.tick % 2 == 0 {
+                SpriteVariant::CornerClaudeWorking0
+            } else {
+                SpriteVariant::CornerClaudeWorking1
+            };
+            (
+                render_claude_corner_logo(busy, i.tick),
+                v,
+                PaletteKey::ClaudeLead,
+            )
+        }
+        ProviderBrand::OpenCode => {
+            let v = if !busy {
+                SpriteVariant::CornerOpenCodeIdle
+            } else if i.tick % 2 == 0 {
+                SpriteVariant::CornerOpenCodeWorking0
+            } else {
+                SpriteVariant::CornerOpenCodeWorking1
+            };
+            (
+                render_opencode_corner_logo(busy, i.tick),
+                v,
+                PaletteKey::OpenCodeLead,
+            )
+        }
+    };
+
+    let idle_z = if busy {
+        None
+    } else {
+        let z_idx = i
+            .now
+            .timestamp_millis()
+            .div_euclid(500)
+            .rem_euclid(IDLE_Z_FRAMES.len() as i64) as usize;
+        Some(IDLE_Z_FRAMES[z_idx])
+    };
+
+    let mut lines = Vec::with_capacity(SPRITE_HEIGHT);
+    let mut pixel_cells = Vec::new();
+    for (r, row_glyphs) in grid.iter().enumerate() {
+        let mut line = String::with_capacity(SPRITE_WIDTH * 3);
+        let y = logo_y.saturating_add(r as u16);
+        for (c, g) in row_glyphs.iter().enumerate() {
+            line.push(g.ch);
+            if let Some(fg) = g.fg {
+                pixel_cells.push(PixelCell {
+                    x: logo_x.saturating_add(c as u16),
+                    y,
+                    fg,
+                    bg: g.bg,
+                });
+            }
+        }
+        lines.push(line);
+    }
+
+    Some(CornerLogo {
+        x: logo_x,
+        y: logo_y,
+        lines,
+        pixel_cells,
+        sprite_placement: SpritePlacement {
+            col: logo_x,
+            row: logo_y,
+            cols: logo_w,
+            rows: logo_h,
+            sprite: SpriteKey { variant, palette },
+        },
+        idle_z,
+    })
+}
+
+/// Embeds only the session display name into the top-left of the outer border
+/// (`╭─ <name> ───...───╮`), leaving the remaining border strokes clean.
+fn populate_outline_info(i: &Snapshot, width: u16, top_y: u16, q: &mut Frame) {
+    let inner = usize::from(width).saturating_sub(2);
+    let max_cols = inner.saturating_sub(4);
+    if max_cols < 3 {
+        return;
+    }
+    let Some(name) = session_display_name(&i.session) else {
+        return;
+    };
+    let mut l = LineBuilder::new();
+    l.data(&name);
+    let text = l.up_to(max_cols);
+    let w = fixed_width(&text);
+    if w == 0 {
+        return;
+    }
+    let trailing = inner.saturating_sub(w + 3);
+    q.highlights.push(Highlight {
+        x: 3,
+        y: top_y,
+        width: w as u16,
+        role: Role::Dim,
+        color: i.theme.text,
+        bold: false,
+    });
+    q.outline_text.top = Some(format!("╭─ {text} {}╮", "─".repeat(trailing)));
 }
 
 /// Minimum height and width for the outer outline. It only shows up when the
@@ -999,8 +1433,6 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
     let full_footer = FOOTER_HEIGHT + u16::from(has_warning) + u16::from(has_failure);
 
     let tree = Graph::new(i);
-    // Height requested by the real positioning, with all agents displayed.
-    let needed = tree.requested_height(width);
 
     // Vertical contest (11.1), from highest priority to lowest. The tree
     // is never hidden by height: it takes one line before anything else. Then the
@@ -1015,34 +1447,85 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
         remaining -= t;
         t
     };
-    let graph_min_h = claim(1);
-    let status_h = claim(1);
-    let title_h = claim(TITLE_HEIGHT);
-    let footer_h = status_h + claim(full_footer - 1);
-    let log_floor_h = claim(LOG_FLOOR);
-    let legend_h = claim(LEGEND_HEIGHT);
-    let graph_h = graph_min_h + claim(needed.saturating_sub(graph_min_h));
-    let log_h = log_floor_h + remaining;
-    // Divider (D-b, D-c): with a chosen height, it overrides the automatic
-    // contest in the space the two regions share, clamped to the minimums of the
-    // moment. With space smaller than the sum of the minimums the divider
-    // steps aside and the usual degradation rules apply — it does not create a new
-    // small-screen case. The choice is not rewritten here: shrinking the
-    // window and going back gives the adjustment back.
-    let available = graph_h + log_h;
-    let (graph_h, log_h) = match i.graph_height {
-        Some(requested) if available >= LIMITS.min_graph + LIMITS.min_log => {
-            let a = divider::heights(available, requested, LIMITS);
-            (a.graph, a.log)
-        }
-        _ => (graph_h, log_h),
+    let (title_h, legend_h, graph_h, log_h, footer_h) = if i.view.boxes_only {
+        // Boxes-only mode (`b`): hide the top bar (title + legend) and bottom
+        // sections (log + footer) so the graph boxes keep their exact rendering
+        // across the freed height. Modal overlays (`/` console and `?` help)
+        // still claim space while open so the user is never trapped in an
+        // invisible prompt or blank help screen.
+        let graph_min_h = claim(1);
+        let footer_h = if i.console.is_open() { claim(1) } else { 0 };
+        let log_h = if i.view.help {
+            // Dotted ruler + header line + every shortcut entry.
+            claim((2 + SHORTCUTS.len()) as u16)
+        } else {
+            0
+        };
+        let graph_h = graph_min_h + remaining;
+        (0, 0, graph_h, log_h, footer_h)
+    } else if i.view.hide_bars {
+        // Barless log mode: omit the top title bar and bottom status bar, giving
+        // their rows to the graph/log contest. The modal `/` console still claims
+        // 1 line while open so the prompt remains visible and usable.
+        let graph_min_h = claim(1);
+        let footer_h = if i.console.is_open() { claim(1) } else { 0 };
+        let log_floor_h = claim(LOG_FLOOR);
+        let legend_h = claim(LEGEND_HEIGHT);
+        let avail_graph_h = graph_min_h.saturating_add(remaining);
+        let needed = tree.requested_height_in(width, avail_graph_h);
+        let extra = needed.saturating_sub(graph_min_h).min(remaining);
+        remaining -= extra;
+        let graph_h = graph_min_h + extra;
+        let log_h = log_floor_h + remaining;
+        let available = graph_h + log_h;
+        let (graph_h, log_h) = match i.graph_height {
+            Some(requested) if available >= LIMITS.min_graph + LIMITS.min_log => {
+                let a = divider::heights(available, requested, LIMITS);
+                (a.graph, a.log)
+            }
+            _ => (graph_h, log_h),
+        };
+        (0, legend_h, graph_h, log_h, footer_h)
+    } else {
+        let graph_min_h = claim(1);
+        let status_h = claim(1);
+        let title_h = claim(TITLE_HEIGHT);
+        let footer_h = status_h + claim(full_footer - 1);
+        let log_floor_h = claim(LOG_FLOOR);
+        let legend_h = claim(LEGEND_HEIGHT);
+        let avail_graph_h = graph_min_h.saturating_add(remaining);
+        let needed = tree.requested_height_in(width, avail_graph_h);
+        let extra = needed.saturating_sub(graph_min_h).min(remaining);
+        remaining -= extra;
+        let graph_h = graph_min_h + extra;
+        let log_h = log_floor_h + remaining;
+        // Divider (D-b, D-c): with a chosen height, it overrides the automatic
+        // contest in the space the two regions share, clamped to the minimums of the
+        // moment. With space smaller than the sum of the minimums the divider
+        // steps aside and the usual degradation rules apply — it does not create a new
+        // small-screen case. The choice is not rewritten here: shrinking the
+        // window and going back gives the adjustment back.
+        let available = graph_h + log_h;
+        let (graph_h, log_h) = match i.graph_height {
+            Some(requested) if available >= LIMITS.min_graph + LIMITS.min_log => {
+                let a = divider::heights(available, requested, LIMITS);
+                (a.graph, a.log)
+            }
+            _ => (graph_h, log_h),
+        };
+        (title_h, legend_h, graph_h, log_h, footer_h)
     };
     let graph_screen_y = title_h + legend_h;
     // The degradation stage comes out of positioning in the space that is left (D6).
     let composition = tree.compose(width, graph_h, graph_screen_y, stage);
 
-    let (title, title_logo_width) = title_line(i, cols);
-    let (title_bg, title_fg) = i.theme.title_bar_colors(i.session.platform);
+    let (title_lines, title_bar_colors) = if title_h > 0 {
+        let (title, title_logo_width) = title_line(i, cols);
+        let (title_bg, title_fg) = i.theme.title_bar_colors(i.session.platform);
+        (vec![title], Some((title_bg, title_fg, title_logo_width)))
+    } else {
+        (Vec::new(), None)
+    };
 
     let legend_y = title_h;
     let graph_y = legend_y + legend_h;
@@ -1050,15 +1533,17 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
     let footer_y = log_y + log_h;
 
     let mut highlights: Vec<Highlight> = Vec::new();
-    if title_h > 0 && title_logo_width > 0 {
-        highlights.push(Highlight {
-            x: 0,
-            y: 0,
-            width: title_logo_width as u16,
-            role: Role::Session,
-            color: title_fg,
-            bold: true,
-        });
+    if let Some((_, title_fg, title_logo_width)) = title_bar_colors {
+        if title_logo_width > 0 {
+            highlights.push(Highlight {
+                x: 0,
+                y: 0,
+                width: title_logo_width as u16,
+                role: Role::Session,
+                color: title_fg,
+                bold: true,
+            });
+        }
     }
     let mut paint = |y: u16, segments: &[Segment]| {
         for t in segments {
@@ -1072,67 +1557,74 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
             });
         }
     };
-    let (legend, segments) = legend_line(i, cols);
-    paint(legend_y, &segments);
+    let legend_lines = if legend_h > 0 {
+        let (legend, segments) = legend_line(i, cols);
+        paint(legend_y, &segments);
+        vec![legend]
+    } else {
+        Vec::new()
+    };
     // The log: dotted ruler at the top, only when there is a line left beyond the floor (the
     // log's floor is for entries, never yielded to the ruler), and on the right the
     // scrollbar, which takes a column from the text instead of invading it.
-    let log_ruler = log_h > LOG_FLOOR;
-    let text_lines = (log_h as usize).saturating_sub(usize::from(log_ruler));
-    let bar = scrollbar(i, text_lines).filter(|_| cols >= 4);
-    let text_cols = cols - usize::from(bar.is_some());
     let mut log_block_lines = Vec::new();
-    let border = |x: usize, width: usize| Segment {
-        x,
-        width,
-        role: Role::Border,
-        color: None,
-    };
-    let mut current_y = log_y;
-    if log_ruler {
-        log_block_lines.push(LOG_RULER.repeat(cols));
-        paint(current_y, &[border(0, cols)]);
-        current_y += 1;
-    }
-    let mut entries = log_lines(i, text_cols, text_lines);
-    if bar.is_some() {
-        entries.resize(text_lines, (String::new(), Vec::new()));
-    }
-    for (k, (line, segments)) in entries.into_iter().enumerate() {
-        paint(current_y + k as u16, &segments);
-        match &bar {
-            Some(b) => {
-                let missing = text_cols.saturating_sub(fixed_width(&line));
-                log_block_lines.push(format!("{line}{}{}", " ".repeat(missing), b[k]));
-                paint(current_y + k as u16, &[border(text_cols, 1)]);
+    if log_h > 0 {
+        let log_ruler = log_h > LOG_FLOOR;
+        let text_lines = (log_h as usize).saturating_sub(usize::from(log_ruler));
+        let bar = scrollbar(i, text_lines).filter(|_| cols >= 4);
+        let text_cols = cols - usize::from(bar.is_some());
+        let border = |x: usize, width: usize| Segment {
+            x,
+            width,
+            role: Role::Border,
+            color: None,
+        };
+        let mut current_y = log_y;
+        if log_ruler {
+            log_block_lines.push(LOG_RULER.repeat(cols));
+            paint(current_y, &[border(0, cols)]);
+            current_y += 1;
+        }
+        let mut entries = log_lines(i, text_cols, text_lines);
+        if bar.is_some() {
+            entries.resize(text_lines, (String::new(), Vec::new()));
+        }
+        for (k, (line, segments)) in entries.into_iter().enumerate() {
+            paint(current_y + k as u16, &segments);
+            match &bar {
+                Some(b) => {
+                    let missing = text_cols.saturating_sub(fixed_width(&line));
+                    log_block_lines.push(format!("{line}{}{}", " ".repeat(missing), b[k]));
+                    paint(current_y + k as u16, &[border(text_cols, 1)]);
+                }
+                None => log_block_lines.push(line),
             }
-            None => log_block_lines.push(line),
         }
     }
     // With the console open, its line **replaces** the status bar's: no new line is
     // created, so the vertical contest and the degradation stay as they are (the console is
     // modal and passing). The configuration-warning and failure lines, above, stay as they are.
-    let (status, segments) = match &i.console {
-        Console::Open { input, message } => console_line(input, message.as_deref(), cols),
-        Console::Closed => status_line(i, cols),
-    };
     let mut footer_lines = Vec::new();
-    if has_warning {
-        footer_lines.push(warning_line(&i.config_warnings, cols));
-    }
-    if has_failure {
-        footer_lines.push(failure_line(&i.warnings, cols));
-    }
-    footer_lines.push(status);
-    // With the footer squeezed, the warnings go first, from top to bottom: the status bar, the last line, is the one that stays.
-    let discarded = footer_lines.len().saturating_sub(footer_h as usize);
-    footer_lines.drain(..discarded);
     if footer_h > 0 {
+        let (status, segments) = match &i.console {
+            Console::Open { input, message } => console_line(input, message.as_deref(), cols),
+            Console::Closed => status_line(i, cols),
+        };
+        if has_warning {
+            footer_lines.push(warning_line(&i.config_warnings, cols));
+        }
+        if has_failure {
+            footer_lines.push(failure_line(&i.warnings, cols));
+        }
+        footer_lines.push(status);
+        // With the footer squeezed, the warnings go first, from top to bottom: the status bar, the last line, is the one that stays.
+        let discarded = footer_lines.len().saturating_sub(footer_h as usize);
+        footer_lines.drain(..discarded);
         paint(footer_y + footer_h - 1, &segments);
     }
     let blocks = vec![
-        block(Region::Title, 0, width, title_h, vec![title]),
-        block(Region::Legend, legend_y, width, legend_h, vec![legend]),
+        block(Region::Title, 0, width, title_h, title_lines),
+        block(Region::Legend, legend_y, width, legend_h, legend_lines),
         block(Region::Graph, graph_y, width, graph_h, composition.lines),
         block(Region::Log, log_y, width, log_h, log_block_lines),
         block(Region::Footer, footer_y, width, footer_h, footer_lines),
@@ -1145,7 +1637,7 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
     highlights.retain(|d| present.contains(&d.y));
     // Bars: the title line and the status line (the last of the footer).
     let mut bands = Vec::new();
-    if title_h > 0 {
+    if let Some((title_bg, title_fg, _)) = title_bar_colors {
         bands.push(Band {
             area: Rectangle {
                 x: 0,
@@ -1177,6 +1669,8 @@ fn inner_layout(i: &Snapshot, width: u16, height: u16, stage: Option<Stage>) -> 
         graph: composition.info,
         highlights,
         outline: None,
+        outline_text: OutlineText::default(),
+        corner_logo: None,
         text: i.theme.text,
         background: i.theme.background,
     }

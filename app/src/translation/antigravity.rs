@@ -285,6 +285,20 @@ impl AntigravityTranslator {
                         tokens,
                     });
                 } else {
+                    if name == "swarm"
+                        && args.and_then(|a| arg_string(a, "action")).as_deref() == Some("title")
+                    {
+                        if let (Some(session), Some(title)) = (
+                            self.context.session.as_ref(),
+                            args.and_then(|a| arg_string(a, "title")),
+                        ) {
+                            out.events.push(Event::SessionTitle {
+                                session: session.clone(),
+                                title,
+                                explicit: false,
+                            });
+                        }
+                    }
                     if name == "swarm_wait" {
                         has_swarm_wait = true;
                     }
@@ -310,6 +324,7 @@ impl AntigravityTranslator {
                         tool_use,
                         name: name.to_owned(),
                         argument: args.and_then(tool_argument),
+                        model: model.clone(),
                         message: message.clone(),
                         tokens,
                     });
