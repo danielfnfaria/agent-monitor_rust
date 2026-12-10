@@ -273,7 +273,8 @@ fn closing_pty_master_exits_promptly_without_spinning_cpu() {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: valid pointers for `openpty(3)`.
+        // SAFETY: valid pointers for `openpty(3)` (`*mut winsize` on macOS, `*const winsize` on Linux).
+        #[allow(clippy::unnecessary_mut_passed)]
         let rc = unsafe {
             libc::openpty(
                 &mut master_fd,
