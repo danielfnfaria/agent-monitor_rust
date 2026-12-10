@@ -4,7 +4,7 @@
 
 **A lightweight, read-only terminal monitor for running AI coding agents — Claude Code, Antigravity CLI (`agy`), and OpenCode.**
 
-[![CI](https://github.com/danielfnfaria/agent-monitor_rust/actions/workflows/ci.yml/badge.svg)](https://github.com/danielfnfaria/agent-monitor_rust/actions/workflows/ci.yml)
+[![CI](https://github.com/danielfnfaria/agent-monitor_rust/workflows/CI/badge.svg)](https://github.com/danielfnfaria/agent-monitor_rust/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/danielfnfaria/agent-monitor_rust)](https://github.com/danielfnfaria/agent-monitor_rust/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](Cargo.toml)
